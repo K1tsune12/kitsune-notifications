@@ -512,6 +512,17 @@ function soundCategoryFor(PN: any, type: any): string | null {
 	return null;
 }
 
+// Kitsune Trophy Toasts (another Millennium plugin) replaces achievement toasts and
+// plays its own sound; it exposes whether it currently owns the achievement sound.
+function trophyToastsOwnsSound(): boolean {
+	try {
+		const api = (window as any).__kitsuneTrophyToasts;
+		return !!(api && typeof api.handlesAchievementSound === 'function' && api.handlesAchievementSound());
+	} catch (_e) {
+		return false;
+	}
+}
+
 // `cat` is a resolved category (desktop base id, or 'ig_'-prefixed for in-game).
 function hasCustomSound(cat: string): boolean {
 	if (!current.customSoundsEnabled) return false;
@@ -627,6 +638,13 @@ function installSoundHook(attempt: number = 0): void {
 	mgr.PlayNavSound = (type: any, mode: any) => {
 		try {
 			const base = soundCategoryFor(PN, type);
+			if (base === SOUND_CAT_ACHIEVEMENT && trophyToastsOwnsSound()) {
+				// Kitsune Trophy Toasts is playing its own sound for this unlock (and already
+				// skips Steam's). If its sound fails it replays Steam's path, landing here again
+				// with the claim released, so ours still plays as the fallback.
+				dlog('achievement sound left to Kitsune Trophy Toasts');
+				return;
+			}
 			if (base) {
 				const rc = soundCatForProfile(base, useOverlayProfile(current));
 				if (hasCustomSound(rc)) { playCustomSound(rc); return; }

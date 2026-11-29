@@ -36,6 +36,7 @@ You need [Millennium](https://steambrew.app) installed first.
 Open Millennium, go to Plugins, find Kitsune Notifications and click Configure. There are four sections: General (desktop position, animation and margins), In-game (optional separate profile while a game runs), Sounds (custom audio per notification type), and Advanced (debug logging and a check for updates button). Changes save automatically.
 
 ## Changelog
+- v0.9.2 - When Kitsune Trophy Toasts plays its own achievement sound, the custom achievement sound here is skipped, so only one plays. If its sound fails, this one plays instead.
 - v0.9.1 - Check for updates button in the Advanced section.
 - v0.9.0 - Choose which monitor toasts appear on (per profile), and keep the entry/exit animation on the active screen. Cross-scale monitors need a steam.exe DPI override (see the Monitor setting's note).
 - v0.8.0 - Custom sound for screenshots, for both desktop and in-game.

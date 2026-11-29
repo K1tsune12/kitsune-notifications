@@ -5,7 +5,7 @@
   },
   "type": "module",
   "name": "kitsune-notifications",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Reposition Steam desktop notification toasts to any screen corner, with directional margins and slide animation.",
   "main": "./frontend/index.jsx",
   "author": "Kitsune",
