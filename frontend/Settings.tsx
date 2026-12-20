@@ -53,6 +53,7 @@ import {
 	subscribeSettings,
 	SUPPORTED_SOUND_FORMATS,
 } from './store';
+import { micaStatus, probeMica, subscribeMica } from './mica';
 import { invalidateSound } from './sound';
 import { sendTestNotification } from './testToast';
 import { UpdateCheckField } from './UpdateCheck';
@@ -161,14 +162,17 @@ export const SettingsPanel = () => {
 	const [section, setSection] = useState<string>(SECTION_GENERAL);
 	const [monitors, setMonitors] = useState<any[]>([]);
 	const [backendOk, setBackendOk] = useState<boolean>(isBackendOk());
+	const [micaOk, setMicaOk] = useState<boolean | null>(micaStatus());
 
 	useEffect(() => {
 		loadSettings().then(setSettings);
 		fetchMonitors().then(setMonitors);
 		const offBackend = subscribeBackend(setBackendOk);
+		const offMica = subscribeMica(setMicaOk);
+		probeMica();
 		// Settings reloaded once the backend answers again.
 		const offSettings = subscribeSettings(setSettings);
-		return () => { offBackend(); offSettings(); };
+		return () => { offBackend(); offSettings(); offMica(); };
 	}, []);
 
 	const monitorOptions = [
@@ -418,7 +422,7 @@ export const SettingsPanel = () => {
 		</DialogControlsSection>
 	);
 
-	const micaCanBlur = (() => { try { return typeof (window as any).__kitsuneMica?.blurWindow === 'function'; } catch (_e) { return false; } })();
+	const micaCanBlur = micaOk !== false;
 	const bgColorText = `hsl(${settings.bgH}, ${settings.bgS}%, ${settings.bgL}%)`;
 	const pickColor = () => {
 		try {

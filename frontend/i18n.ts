@@ -21,7 +21,7 @@ const en = {
 	'look.colorReset': 'Steam default',
 	'look.blur': 'Blur behind (Kitsune Mica)',
 	'look.blurDesc': 'Frosted glass behind desktop toasts, done by Kitsune Mica. In-game toasts are drawn inside the game, so they can only be see-through.',
-	'look.blurMissing': 'Needs a Kitsune Mica version that can blur toasts; it was not found, so toasts are only see-through for now.',
+	'look.blurMissing': 'Kitsune Mica (a version that can blur toasts) did not answer, so toasts are only see-through for now.',
 	'loading': 'Loading settings…',
 	'backend.down': "The plugin's backend is not running, so settings cannot be read from or saved to disk right now. Your last saved settings are in use and changes apply for this session only. Restarting Steam fixes it.",
 
@@ -130,7 +130,7 @@ const ptBR: Record<Key, string> = {
 	'look.colorReset': 'Padrão do Steam',
 	'look.blur': 'Desfoque atrás (Kitsune Mica)',
 	'look.blurDesc': 'Vidro fosco atrás das notificações do desktop, feito pelo Kitsune Mica. Em jogo as notificações são desenhadas dentro do jogo, então só ficam transparentes.',
-	'look.blurMissing': 'Precisa de uma versão do Kitsune Mica que desfoque notificações; ela não foi encontrada, então por enquanto as notificações ficam só transparentes.',
+	'look.blurMissing': 'O Kitsune Mica (uma versão que desfoca notificações) não respondeu, então por enquanto as notificações ficam só transparentes.',
 	'loading': 'Carregando configurações…',
 	'backend.down': 'O backend do plugin não está rodando, então as configurações não podem ser lidas nem salvas no disco agora. As últimas configurações salvas estão em uso e as mudanças valem só nesta sessão. Reiniciar o Steam resolve.',
 

@@ -16,6 +16,7 @@ import {
 } from './config';
 import { alive, onTeardown, patchMethod, teardownAll } from './hooks';
 import { initLanguage } from './i18n';
+import { markForGlass, micaStatus, patchMarkedWindows, probeMica } from './mica';
 import { sendTestNotification } from './testToast';
 import { SettingsPanel } from './Settings';
 import { installSoundHooks, reloadSounds } from './sound';
@@ -266,24 +267,6 @@ function tagCard(win: any): boolean {
 	return false;
 }
 
-const micaAvailable = (): boolean => {
-	try { return typeof (window as any).__kitsuneMica?.blurWindow === 'function'; } catch (_e) { return false; }
-};
-
-/** Ask Kitsune Mica to blur behind a desktop toast window (needs a Mica build with
- *  `__kitsuneMica.blurWindow`; without it the toast is only see-through). */
-function requestMicaBlur(title: string): void {
-	try {
-		const api = (window as any).__kitsuneMica;
-		if (api && typeof api.blurWindow === 'function') {
-			Promise.resolve(api.blurWindow(title, { corners: 'round' })).then(
-				(ok: unknown) => dlog(`Mica blur for ${title}: ${ok}`),
-				(e: unknown) => dlog(`Mica blur for ${title} failed: ${errText(e)}`),
-			);
-		}
-	} catch (_e) { /* optional */ }
-}
-
 /** The entry runs once `kitsune-in` is added (when Steam shows the window), the exit
  *  with `kitsune-exiting`. Targets html (not body) so the whole document animates
  *  without a ghost frame. */
@@ -401,7 +384,7 @@ function handlePopupCreated(popup: any): void {
 
 	// Glass (Kitsune Mica blur): the blur covers the whole window, so a travelling effect
 	// moves the window itself on entry and exit instead of the content inside it.
-	const glass = !!(state.current.bgCustom && state.current.bgBlur && !m[1] && micaAvailable());
+	const glass = !!(state.current.bgCustom && state.current.bgBlur && !m[1] && micaStatus() !== false);
 	const glassMoves = () => glass && effectMovesWindow(activeEffect(state.current));
 
 	// Snapshot before hooking: drives our own moves without recursing through the hook.
@@ -446,6 +429,7 @@ function handlePopupCreated(popup: any): void {
 			known.w = w;
 			known.h = h;
 			if (!exitAnimating && !steppedAside()) { const t = baseTarget(); moveRaw(t.x, t.y); }
+			if (glass) patchMarkedWindows();
 		}
 		return ret;
 	}, false);
@@ -463,6 +447,7 @@ function handlePopupCreated(popup: any): void {
 		if (finished || handedOff) return;
 		if (win.document?.documentElement) {
 			injectAnimationCss(win, activeEffect(state.current), activePosition(state.current), activeSlideDirection(state.current), animMs(state.current));
+			if (glass) markForGlass(win);
 			if (state.current.bgCustom) {
 				// Steam renders the card a moment after the window exists.
 				const tryTag = (n: number) => { if (!finished && !handedOff && !tagCard(win) && n < 40) setTimeout(() => tryTag(n + 1), 25); };
@@ -600,10 +585,13 @@ function handlePopupCreated(popup: any): void {
 			const easeBack = (p: number) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
 			slideWindow(from, baseTarget, animMs(settings), bounce ? easeBack : easeOut, () => {
 				if (!exitStarted) { exitAnimating = false; const t = baseTarget(); moveRaw(t.x, t.y); }
+				patchMarkedWindows();
 			});
 		} else if (!handedOff) {
 			try { win.document?.documentElement?.classList?.add('kitsune-in'); } catch (_e) { /* ignore */ }
 		}
+		// Mica patches the window once it is really on screen (its calls are cheap).
+		if (glass) { later(() => markForGlass(win), 0); later(patchMarkedWindows, 300); }
 		scheduleExit();
 	};
 
@@ -616,10 +604,6 @@ function handlePopupCreated(popup: any): void {
 	if (rShow) restores.push(rShow);
 	// No ShowWindow seen (hook missing, or Steam showed it another way): start anyway.
 	later(onShown, rShow ? SHOW_FALLBACK_MS : 0);
-
-	// Desktop toasts are real windows: Kitsune Mica can blur behind them. In-game ones
-	// are drawn inside the game, where only transparency is possible.
-	if (state.current.bgCustom && state.current.bgBlur && !m[1]) requestMicaBlur(name);
 
 	dlog(`toast ${name} hooked into slot ${slot}`);
 }
@@ -713,6 +697,7 @@ installPopupHooks();
 installGameLifecycleHook();
 refreshMonitors();
 refreshDefaultDpi();
+setTimeout(() => { if (alive()) probeMica(); }, 3000);
 
 (window as any).__kitsuneNotifications = {
 	version: PLUGIN_VERSION,
