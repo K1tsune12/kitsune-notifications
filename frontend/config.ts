@@ -53,6 +53,13 @@ export const DEFAULTS = {
 	overlayMarginRightPx: 16,
 	overlayMarginBottomPx: 16,
 	overlayMarginLeftPx: 16,
+	// Custom toast background (HSL colour + opacity), optional Kitsune Mica blur behind.
+	bgCustom: false,
+	bgH: 211,
+	bgS: 32,
+	bgL: 8,
+	bgOpacity: 70,
+	bgBlur: true,
 	customSoundsEnabled: false,
 	masterVolume: 100,
 	soundFileMessage: '',

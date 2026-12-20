@@ -229,6 +229,60 @@ function keyframesFor(effect: string, position: number, direction: string): Keyf
 }
 
 const STYLE_ATTR = 'data-kitsune';
+const CARD_ATTR = 'data-kitsune-card';
+
+const clamp = (v: unknown, lo: number, hi: number, dflt: number): number => {
+	const n = Number(v);
+	return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dflt;
+};
+
+/** Custom background: Steam's own toast card gradient (#23262e -> #0e141b) redone in
+ *  the chosen colour and opacity. */
+function backgroundCss(s: Settings): string {
+	if (!s.bgCustom) return '';
+	const h = clamp(s.bgH, 0, 360, 211);
+	const sat = clamp(s.bgS, 0, 100, 32);
+	const l = clamp(s.bgL, 0, 100, 8);
+	const a = clamp(s.bgOpacity, 0, 100, 70) / 100;
+	const light = Math.min(100, l + 8);
+	return `[${CARD_ATTR}] { background: radial-gradient(155.42% 100% at 0 0, hsla(${h}, ${sat}%, ${light}%, ${a}) 0%, hsla(${h}, ${sat}%, ${l}%, ${a}) 100%) !important; }`;
+}
+
+/** Mark Steam's toast card (the first element under body with a gradient background),
+ *  so the background rule needs none of Steam's hashed class names. */
+function tagCard(win: any): boolean {
+	const doc = win.document;
+	if (!doc?.body) return false;
+	if (doc.querySelector(`[${CARD_ATTR}]`)) return true;
+	const queue: [Element, number][] = Array.from(doc.body.children as HTMLCollection).map((e) => [e, 1] as [Element, number]);
+	while (queue.length) {
+		const [el, depth] = queue.shift()!;
+		try {
+			const bi: string = win.getComputedStyle(el).backgroundImage || '';
+			if (bi.indexOf('gradient') !== -1) { el.setAttribute(CARD_ATTR, '1'); return true; }
+		} catch (_e) { /* detached */ }
+		if (depth < 4) for (const c of Array.from(el.children)) queue.push([c, depth + 1]);
+	}
+	return false;
+}
+
+const micaAvailable = (): boolean => {
+	try { return typeof (window as any).__kitsuneMica?.blurWindow === 'function'; } catch (_e) { return false; }
+};
+
+/** Ask Kitsune Mica to blur behind a desktop toast window (needs a Mica build with
+ *  `__kitsuneMica.blurWindow`; without it the toast is only see-through). */
+function requestMicaBlur(title: string): void {
+	try {
+		const api = (window as any).__kitsuneMica;
+		if (api && typeof api.blurWindow === 'function') {
+			Promise.resolve(api.blurWindow(title, { corners: 'round' })).then(
+				(ok: unknown) => dlog(`Mica blur for ${title}: ${ok}`),
+				(e: unknown) => dlog(`Mica blur for ${title} failed: ${errText(e)}`),
+			);
+		}
+	} catch (_e) { /* optional */ }
+}
 
 /** The entry runs once `kitsune-in` is added (when Steam shows the window), the exit
  *  with `kitsune-exiting`. Targets html (not body) so the whole document animates
@@ -246,6 +300,7 @@ function injectAnimationCss(win: any, effect: string, position: number, directio
 		html.kitsune-in { animation: kitsune-toast-in ${ms}ms ${k.inEasing} both; }
 		html.kitsune-exiting { animation: kitsune-toast-out var(--kitsune-exit-ms, ${ms}ms) ${k.outEasing} both; }
 		html, body { background: transparent !important; }
+		${backgroundCss(state.current)}
 	`;
 	(doc.head || doc.documentElement).appendChild(style);
 }
@@ -340,7 +395,14 @@ function handlePopupCreated(popup: any): void {
 	const later = (fn: () => void, ms: number) => { timers.push(window.setTimeout(fn, Math.max(0, ms))); };
 	const known: Size = { w: 0, h: 0 };
 	const baseTarget = () => computeTargetXY(win, state.current, slot, toastSize(win, known));
+	// Override point while our own entry/exit moves the window (Steam's per-frame MoveTo
+	// calls land there too instead of fighting the animation).
 	const targetFor = () => (exitAnimating ? { x: exitX, y: exitY } : baseTarget());
+
+	// Glass (Kitsune Mica blur): the blur covers the whole window, so a travelling effect
+	// moves the window itself on entry and exit instead of the content inside it.
+	const glass = !!(state.current.bgCustom && state.current.bgBlur && !m[1] && micaAvailable());
+	const glassMoves = () => glass && effectMovesWindow(activeEffect(state.current));
 
 	// Snapshot before hooking: drives our own moves without recursing through the hook.
 	const rawMove = sc.MoveTo.bind(sc);
@@ -401,6 +463,11 @@ function handlePopupCreated(popup: any): void {
 		if (finished || handedOff) return;
 		if (win.document?.documentElement) {
 			injectAnimationCss(win, activeEffect(state.current), activePosition(state.current), activeSlideDirection(state.current), animMs(state.current));
+			if (state.current.bgCustom) {
+				// Steam renders the card a moment after the window exists.
+				const tryTag = (n: number) => { if (!finished && !handedOff && !tagCard(win) && n < 40) setTimeout(() => tryTag(n + 1), 25); };
+				tryTag(0);
+			}
 		} else if (attempts < DOC_READY_RETRY_LIMIT) {
 			setTimeout(() => tryInject(attempts + 1), DOC_READY_RETRY_MS);
 		}
@@ -418,12 +485,14 @@ function handlePopupCreated(popup: any): void {
 		const r = activeMonitorRect(win, settings);
 		const { w, h } = toastSize(win, known);
 		const start = baseTarget();
-		try {
-			const el = win.document?.documentElement;
-			el?.style?.setProperty('--kitsune-exit-ms', `${ms}ms`);
-			el?.classList?.add('kitsune-exiting');
-			el?.classList?.remove('kitsune-in');
-		} catch (_e) { /* doc may be gone */ }
+		if (!glassMoves()) {
+			try {
+				const el = win.document?.documentElement;
+				el?.style?.setProperty('--kitsune-exit-ms', `${ms}ms`);
+				el?.classList?.add('kitsune-exiting');
+				el?.classList?.remove('kitsune-in');
+			} catch (_e) { /* doc may be gone */ }
+		}
 		dlog(`toast ${name} exit (${ms} ms)`);
 
 		if (!effectMovesWindow(effect)) {
@@ -444,22 +513,32 @@ function handlePopupCreated(popup: any): void {
 			return;
 		}
 
-		const d = resolvedDirection(activePosition(settings), activeSlideDirection(settings));
-		let endX = start.x;
-		let endY = start.y;
-		if (d === SLIDE_LEFT) endX = r.left - w - OFF_SCREEN_BUFFER;
-		else if (d === SLIDE_RIGHT) endX = r.left + r.width + OFF_SCREEN_BUFFER;
-		else if (d === SLIDE_UP) endY = r.top - h - OFF_SCREEN_BUFFER;
-		else endY = r.top + r.height + OFF_SCREEN_BUFFER;
-		// A monitor in that direction: confine the slide to this screen (no bleed).
-		if (hasNeighbor(r, d)) {
-			endX = Math.max(r.left, Math.min(endX, r.left + r.width - w));
-			endY = Math.max(r.top, Math.min(endY, r.top + r.height - h));
-		}
+		const end = offPoint(start, r, w, h, resolvedDirection(activePosition(settings), activeSlideDirection(settings)));
+		slideWindow(start, end, ms, (p) => 1 - Math.pow(1 - p, 3), () => {});
+	};
 
-		exitX = start.x;
-		exitY = start.y;
+	/** Off-screen point beyond the active monitor's edge in direction d (confined to the
+	 *  screen when another monitor sits there, so nothing bleeds onto it). */
+	const offPoint = (start: { x: number; y: number }, r: MonitorRect, w: number, h: number, d: string) => {
+		let x = start.x;
+		let y = start.y;
+		if (d === SLIDE_LEFT) x = r.left - w - OFF_SCREEN_BUFFER;
+		else if (d === SLIDE_RIGHT) x = r.left + r.width + OFF_SCREEN_BUFFER;
+		else if (d === SLIDE_UP) y = r.top - h - OFF_SCREEN_BUFFER;
+		else y = r.top + r.height + OFF_SCREEN_BUFFER;
+		if (hasNeighbor(r, d)) {
+			x = Math.max(r.left, Math.min(x, r.left + r.width - w));
+			y = Math.max(r.top, Math.min(y, r.top + r.height - h));
+		}
+		return { x, y };
+	};
+
+	/** Move the OS window from `a` to `b` over `ms` (rAF), holding Steam's moves off. */
+	const slideWindow = (a: { x: number; y: number }, b: { x: number; y: number } | (() => { x: number; y: number }), ms: number, ease: (p: number) => number, done: () => void) => {
+		exitX = a.x;
+		exitY = a.y;
 		exitAnimating = true;
+		moveRaw(exitX, exitY);
 		const perf = win.performance && typeof win.performance.now === 'function' ? win.performance : performance;
 		const startedAt = perf.now();
 		const raf = (fn: () => void) => {
@@ -468,12 +547,14 @@ function handlePopupCreated(popup: any): void {
 		};
 		const step = () => {
 			if (finished) return;
+			const to = typeof b === 'function' ? b() : b;
 			const p = Math.min((perf.now() - startedAt) / ms, 1);
-			const eased = 1 - Math.pow(1 - p, 3);
-			exitX = Math.round(start.x + (endX - start.x) * eased);
-			exitY = Math.round(start.y + (endY - start.y) * eased);
+			const e = ease(p);
+			exitX = Math.round(a.x + (to.x - a.x) * e);
+			exitY = Math.round(a.y + (to.y - a.y) * e);
 			moveRaw(exitX, exitY);
 			if (p < 1) raf(step);
+			else done();
 		};
 		raf(step);
 	};
@@ -507,7 +588,20 @@ function handlePopupCreated(popup: any): void {
 	const onShown = () => {
 		if (shownAt || finished) return;
 		shownAt = Date.now();
-		if (!handedOff) {
+		if (!handedOff && glassMoves()) {
+			// Slide the blurred window in from off-screen; Steam's moves wait until it lands.
+			const settings = state.current;
+			const { w, h } = toastSize(win, known);
+			const target = baseTarget();
+			const from = offPoint(target, activeMonitorRect(win, settings), w, h, resolvedDirection(activePosition(settings), activeSlideDirection(settings)));
+			const bounce = activeEffect(settings) === EFFECT_BOUNCE;
+			const easeOut = (p: number) => 1 - Math.pow(1 - p, 3);
+			// Overshoot like the CSS cubic-bezier(0.34, 1.56, 0.64, 1) used for Bounce.
+			const easeBack = (p: number) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
+			slideWindow(from, baseTarget, animMs(settings), bounce ? easeBack : easeOut, () => {
+				if (!exitStarted) { exitAnimating = false; const t = baseTarget(); moveRaw(t.x, t.y); }
+			});
+		} else if (!handedOff) {
 			try { win.document?.documentElement?.classList?.add('kitsune-in'); } catch (_e) { /* ignore */ }
 		}
 		scheduleExit();
@@ -522,6 +616,10 @@ function handlePopupCreated(popup: any): void {
 	if (rShow) restores.push(rShow);
 	// No ShowWindow seen (hook missing, or Steam showed it another way): start anyway.
 	later(onShown, rShow ? SHOW_FALLBACK_MS : 0);
+
+	// Desktop toasts are real windows: Kitsune Mica can blur behind them. In-game ones
+	// are drawn inside the game, where only transparency is possible.
+	if (state.current.bgCustom && state.current.bgBlur && !m[1]) requestMicaBlur(name);
 
 	dlog(`toast ${name} hooked into slot ${slot}`);
 }

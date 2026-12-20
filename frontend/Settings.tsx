@@ -1,4 +1,5 @@
 import {
+	ColorPickerModal,
 	DialogButton,
 	DialogControlsSection,
 	Dropdown,
@@ -6,6 +7,7 @@ import {
 	Field,
 	type SingleDropdownOption,
 	SliderField,
+	showModal,
 	ToggleField,
 } from '@steambrew/client';
 import {
@@ -104,11 +106,13 @@ const effectTravels = (effect: string): boolean =>
 
 const SECTION_GENERAL = 'general';
 const SECTION_OVERLAY = 'overlay';
+const SECTION_LOOK = 'look';
 const SECTION_SOUNDS = 'sounds';
 const SECTION_ADVANCED = 'advanced';
 const SECTION_OPTIONS: { data: string; label: Key }[] = [
 	{ data: SECTION_GENERAL, label: 'section.general' },
 	{ data: SECTION_OVERLAY, label: 'section.overlay' },
+	{ data: SECTION_LOOK, label: 'section.look' },
 	{ data: SECTION_SOUNDS, label: 'section.sounds' },
 	{ data: SECTION_ADVANCED, label: 'section.advanced' },
 ];
@@ -414,6 +418,68 @@ export const SettingsPanel = () => {
 		</DialogControlsSection>
 	);
 
+	const micaCanBlur = (() => { try { return typeof (window as any).__kitsuneMica?.blurWindow === 'function'; } catch (_e) { return false; } })();
+	const bgColorText = `hsl(${settings.bgH}, ${settings.bgS}%, ${settings.bgL}%)`;
+	const pickColor = () => {
+		try {
+			showModal(
+				<ColorPickerModal
+					title={t('look.color')}
+					defaultH={settings.bgH}
+					defaultS={settings.bgS}
+					defaultL={settings.bgL}
+					defaultA={settings.bgOpacity / 100}
+					onConfirm={(hsla: string) => {
+						const m = /hsla?\(\s*([\d.]+)\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%\s*(?:,\s*([\d.]+))?/.exec(hsla || '');
+						if (!m) return;
+						const next: Settings = {
+							...settings,
+							bgH: Math.round(Number(m[1])),
+							bgS: Math.round(Number(m[2])),
+							bgL: Math.round(Number(m[3])),
+							bgOpacity: m[4] !== undefined ? Math.round(Number(m[4]) * 100) : settings.bgOpacity,
+						};
+						setSettings(next);
+						void saveSettings(next);
+					}}
+				/> as any,
+				window,
+			);
+		} catch (_e) { /* picker unavailable */ }
+	};
+	const resetColor = () => {
+		const next: Settings = { ...settings, bgH: DEFAULTS.bgH, bgS: DEFAULTS.bgS, bgL: DEFAULTS.bgL };
+		setSettings(next);
+		void saveSettings(next);
+	};
+
+	const lookSection = (
+		<DialogControlsSection>
+			<ToggleField
+				label={t('look.custom')}
+				description={t('look.customDesc')}
+				checked={settings.bgCustom}
+				onChange={(checked: boolean) => update('bgCustom', checked)}
+			/>
+			{percentSlider('bgOpacity', t('look.opacity'), !settings.bgCustom, t('look.opacityDesc'))}
+			<Field label={t('look.color')} description={t('look.colorDesc', { c: bgColorText })}>
+				<div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+					<div style={{ width: '28px', height: '28px', borderRadius: '4px', border: '1px solid rgba(255,255,255,0.3)', background: `hsla(${settings.bgH}, ${settings.bgS}%, ${settings.bgL}%, ${settings.bgOpacity / 100})` }} />
+					<DialogButton style={{ minWidth: '120px' }} disabled={!settings.bgCustom} onClick={pickColor}>{t('look.colorPick')}</DialogButton>
+					<DialogButton style={{ minWidth: '120px' }} disabled={!settings.bgCustom} onClick={resetColor}>{t('look.colorReset')}</DialogButton>
+				</div>
+			</Field>
+			<ToggleField
+				label={t('look.blur')}
+				description={micaCanBlur ? t('look.blurDesc') : `${t('look.blurDesc')} ${t('look.blurMissing')}`}
+				checked={settings.bgBlur}
+				disabled={!settings.bgCustom}
+				onChange={(checked: boolean) => update('bgBlur', checked)}
+			/>
+			<TestField />
+		</DialogControlsSection>
+	);
+
 	const advancedSection = (
 		<DialogControlsSection>
 			<ToggleField
@@ -429,6 +495,7 @@ export const SettingsPanel = () => {
 
 	const sectionContent =
 		section === SECTION_OVERLAY ? overlaySection :
+		section === SECTION_LOOK ? lookSection :
 		section === SECTION_SOUNDS ? soundsSection :
 		section === SECTION_ADVANCED ? advancedSection :
 		generalSection;
