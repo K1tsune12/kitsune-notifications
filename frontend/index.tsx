@@ -1,79 +1,63 @@
-import { callable, definePlugin, findModuleExport, IconsModule, modules } from '@steambrew/client';
+import { definePlugin, IconsModule } from '@steambrew/client';
 import {
-	DEFAULTS,
 	EFFECT_BOUNCE,
 	EFFECT_FADE,
 	EFFECT_SCALE,
-	fetchMonitors,
-	getSoundDataUri,
-	loadSettings,
-	monitorLogicalRect,
-	type MonitorRect,
+	EFFECT_SLIDE,
 	POSITION_BOTTOM_LEFT,
 	POSITION_BOTTOM_RIGHT,
 	POSITION_TOP_LEFT,
 	POSITION_TOP_RIGHT,
 	type Settings,
-	SettingsPanel,
 	SLIDE_DOWN,
 	SLIDE_LEFT,
 	SLIDE_RIGHT,
 	SLIDE_UP,
-	SOUND_CAT_ACHIEVEMENT,
-	SOUND_CAT_FRIEND_INGAME,
-	SOUND_CAT_FRIEND_ONLINE,
-	SOUND_CAT_GENERAL,
-	SOUND_CAT_MESSAGE,
-	SOUND_CAT_SCREENSHOT,
-	soundCatForProfile,
-	soundSettingKey,
-	soundVolumeKey,
-	subscribeSettings,
-} from './Settings';
+} from './config';
+import { alive, onTeardown, patchMethod, teardownAll } from './hooks';
+import { initLanguage } from './i18n';
+import { sendTestNotification } from './testToast';
+import { SettingsPanel } from './Settings';
+import { installSoundHooks, reloadSounds } from './sound';
+import { dlog, errText, isInGame, state, useOverlayProfile } from './state';
+import { fetchMonitors, loadSettings, monitorLogicalRect, type MonitorRect, setReloadHandler, subscribeSettings } from './store';
+import { version as PLUGIN_VERSION } from '../package.json';
 
-// Hook each toast popup's own SteamClient.Window.MoveTo so every Steam-driven
-// reposition (entry slide, periodic snap-back) lands at our configured corner.
+// Toast popups: Steam creates one hidden window per toast, named
+// `notificationtoasts_<id>_desktop` (desktop) or `notificationtoasts_uid<appid>-<id>`
+// (in-game), shows it with ShowWindow and then drives it every animation frame with
+// popup.SteamClient.Window.MoveTo(x, y, dpi). We hook that window's MoveTo so every
+// move lands on our corner, and run our own entry/exit animation around Steam's
+// real toast lifetime.
 
-interface SteamPopup {
-	window?: Window & { name?: string };
-}
+// A reloaded copy of the plugin first undoes the old copy's hooks.
+try { (window as any).__kitsuneNotifications?.teardown?.(); } catch (_e) { /* old copy gone */ }
 
-interface SteamPopupManager {
-	AddPopupCreatedCallback(cb: (popup: SteamPopup) => void): { Unregister(): void };
-	AddPopupDestroyedCallback(cb: (popup: SteamPopup) => void): { Unregister(): void };
-}
+const TOAST_NAME_RE = /^notificationtoasts_(?:uid(\d+)-)?(\d+)/;
 
-let current: Settings = { ...DEFAULTS };
+// Steam's toast timing (steamui ToastManager): 300 ms fade-in after ShowWindow, the
+// notification's nToastDurationMS (5000 by default) on screen, 300 ms fade-out, then
+// HideWindow and the window closes.
+const STEAM_FADE_IN_MS = 300;
+const STEAM_FADE_OUT_MS = 300;
+const STEAM_DEFAULT_TOAST_MS = 5000;
 
-// Timestamp of the last toast popup, so custom sounds only fire alongside a real
-// notification (Steam also plays the message sound at login and in focused chats).
-let lastToastAt = 0;
-const TOAST_SOUND_WINDOW_MS = 2000;
-
-// Steam replays friend status sounds in bulk when a game launches/closes; swallow that burst.
-let friendSuppressUntil = 0;
-const FRIEND_REFRESH_SUPPRESS_MS = 5000;
-
-const debugLog = callable<[{ payload: string }], string>('DebugLog');
-const dlog = (msg: string) => {
-	if (!current.debugMode) return;
-	debugLog({ payload: msg }).catch(() => {});
-};
-
-const TOAST_W_FALLBACK = 425;
+const TOAST_W_FALLBACK = 283;
 const TOAST_H_FALLBACK = 105;
 const CASCADE_GAP = 6;
 const MAX_SLOTS = 16;
-const ANIM_DURATION_MS = 320;
-const TOAST_LIFETIME_MS = 5000;
 const OFF_SCREEN_BUFFER = 50;
 const HOOK_RETRY_LIMIT = 60;
 const HOOK_RETRY_MS = 500;
 const DOC_READY_RETRY_LIMIT = 20;
 const DOC_READY_RETRY_MS = 25;
 const FRAME_FALLBACK_MS = 16;
+const SHOW_FALLBACK_MS = 3000;
+const RESOLVED_POLL_MS = 50;
+const POPPED_TTL_MS = 120000;
 
-// First-available-slot allocator for cascade stacking.
+// --- slots (cascade stacking) ------------------------------------------------------------
+
 const slots: (string | null)[] = new Array(MAX_SLOTS).fill(null);
 
 function claimSlot(name: string): number {
@@ -89,18 +73,13 @@ function releaseSlot(name: string): void {
 	}
 }
 
-let gamesRunning = 0;
-const isInGame = (): boolean => gamesRunning > 0;
-const useOverlayProfile = (s: Settings): boolean => s.overlayEnabled && isInGame();
+// --- active profile ----------------------------------------------------------------------
 
-const activePosition = (s: Settings): number =>
-	useOverlayProfile(s) ? s.overlayPosition : s.position;
-
-const activeEffect = (s: Settings): string =>
-	useOverlayProfile(s) ? s.overlayEffect : s.effect;
-
-const activeSlideDirection = (s: Settings): string =>
-	useOverlayProfile(s) ? s.overlaySlideDirection : s.slideDirection;
+const activePosition = (s: Settings): number => (useOverlayProfile(s) ? s.overlayPosition : s.position);
+const activeEffect = (s: Settings): string => (useOverlayProfile(s) ? s.overlayEffect : s.effect);
+const activeSlideDirection = (s: Settings): string => (useOverlayProfile(s) ? s.overlaySlideDirection : s.slideDirection);
+const activeMonitorIndex = (s: Settings): number => (useOverlayProfile(s) ? s.overlayMonitorIndex : s.monitorIndex);
+const animMs = (s: Settings): number => Math.max(50, Math.min(2000, Number(s.animDurationMs) || 320));
 
 function activeMargins(s: Settings): { mt: number; mr: number; mb: number; ml: number } {
 	if (useOverlayProfile(s)) {
@@ -109,16 +88,27 @@ function activeMargins(s: Settings): { mt: number; mr: number; mb: number; ml: n
 	return { mt: s.marginTopPx, mr: s.marginRightPx, mb: s.marginBottomPx, ml: s.marginLeftPx };
 }
 
-// Cached logical monitor rects (refreshed periodically so display changes are picked up).
+// --- monitors ----------------------------------------------------------------------------
+
+// Logical monitor rects, enumerated once at startup (a native call; running it while a
+// game changes the display mode can crash the enumeration).
 let monitorsLogical: MonitorRect[] = [];
 function refreshMonitors(): void {
 	fetchMonitors().then((mons) => { monitorsLogical = mons.map(monitorLogicalRect); }).catch(() => {});
 }
 
-const activeMonitorIndex = (s: Settings): number =>
-	useOverlayProfile(s) ? s.overlayMonitorIndex : s.monitorIndex;
+// The DPI Steam passes to MoveTo for desktop toasts (its default monitor's scale), used
+// until a popup's own MoveTo call tells us the real value.
+let defaultDpi: number | null = null;
+function refreshDefaultDpi(): void {
+	try {
+		(window as any).SteamClient?.Window?.GetDefaultMonitorDimensions?.()
+			.then((d: any) => { if (typeof d?.flHorizontalScale === 'number' && d.flHorizontalScale > 0) defaultDpi = d.flHorizontalScale; })
+			.catch(() => {});
+	} catch (_e) { /* optional */ }
+}
 
-// Work-area rect used for positioning: the chosen monitor, or the toast's current screen (auto).
+/** Work area used for positioning: the chosen monitor, or the toast's current screen. */
 function activeMonitorRect(win: any, settings: Settings): MonitorRect {
 	const idx = activeMonitorIndex(settings);
 	if (idx >= 0 && monitorsLogical[idx]) return monitorsLogical[idx];
@@ -129,7 +119,7 @@ function activeMonitorRect(win: any, settings: Settings): MonitorRect {
 const rectsOverlapV = (a: MonitorRect, b: MonitorRect): boolean => a.top < b.top + b.height && a.top + a.height > b.top;
 const rectsOverlapH = (a: MonitorRect, b: MonitorRect): boolean => a.left < b.left + b.width && a.left + a.width > b.left;
 
-// Whether another monitor sits immediately beyond `rect` in direction `dir`.
+/** Whether another monitor sits immediately beyond `rect` in direction `dir`. */
 function hasNeighbor(rect: MonitorRect, dir: string): boolean {
 	const T = 8;
 	for (const m of monitorsLogical) {
@@ -168,222 +158,255 @@ function computeTargetXY(win: any, settings: Settings, slot: number): { x: numbe
 	return { x, y };
 }
 
-// Off-screen transform; SLIDE_AUTO follows the corner, otherwise explicit.
-function slideTransform(position: number, direction: string): string {
-	switch (direction) {
+// --- animation CSS -----------------------------------------------------------------------
+
+/** The direction a travelling effect uses: explicit, or (auto) away from the corner. */
+function resolvedDirection(position: number, direction: string): string {
+	if (direction === SLIDE_UP || direction === SLIDE_DOWN || direction === SLIDE_LEFT || direction === SLIDE_RIGHT) return direction;
+	return position === POSITION_TOP_RIGHT || position === POSITION_TOP_LEFT ? SLIDE_UP : SLIDE_DOWN;
+}
+
+function offTransform(dir: string): string {
+	switch (dir) {
 		case SLIDE_UP: return 'translateY(-110%)';
 		case SLIDE_DOWN: return 'translateY(110%)';
 		case SLIDE_LEFT: return 'translateX(-110%)';
-		case SLIDE_RIGHT: return 'translateX(110%)';
-	}
-	// SLIDE_AUTO
-	switch (position) {
-		case POSITION_TOP_RIGHT:
-		case POSITION_TOP_LEFT:
-			return 'translateY(-110%)';
-		case POSITION_BOTTOM_RIGHT:
-		case POSITION_BOTTOM_LEFT:
-		default:
-			return 'translateY(110%)';
+		default: return 'translateX(110%)';
 	}
 }
 
-// Slide/Bounce move the OS window off-screen; Fade/Scale animate in place.
-function effectMovesWindow(effect: string): boolean {
-	return effect !== EFFECT_FADE && effect !== EFFECT_SCALE;
-}
+/** Fade and Scale animate in place; the travelling effects move the OS window too. */
+const effectMovesWindow = (effect: string): boolean => effect !== EFFECT_FADE && effect !== EFFECT_SCALE;
 
-interface Keyframes {
-	inFrom: string;
-	inTo: string;
-	outFrom: string;
-	outTo: string;
-	inEasing: string;
-	outEasing: string;
-	origin: string;
-}
-
-// transform-origin so Scale zooms from the toast's corner, not the center.
 function cornerOrigin(position: number): string {
 	switch (position) {
 		case POSITION_TOP_RIGHT: return 'top right';
 		case POSITION_TOP_LEFT: return 'top left';
 		case POSITION_BOTTOM_LEFT: return 'bottom left';
-		case POSITION_BOTTOM_RIGHT:
 		default: return 'bottom right';
 	}
 }
 
-// Per-effect entry/exit keyframe state.
+interface Keyframes { from: string; to: string; inEasing: string; outEasing: string; origin: string; }
+
 function keyframesFor(effect: string, position: number, direction: string): Keyframes {
-	const off = slideTransform(position, direction);
+	const off = offTransform(resolvedDirection(position, direction));
 	switch (effect) {
 		case EFFECT_FADE:
-			return {
-				inFrom: 'opacity: 0;',
-				inTo: 'opacity: 1;',
-				outFrom: 'opacity: 1;',
-				outTo: 'opacity: 0;',
-				inEasing: 'ease-out',
-				outEasing: 'ease-in',
-				origin: 'center',
-			};
+			return { from: 'opacity: 0;', to: 'opacity: 1;', inEasing: 'ease-out', outEasing: 'ease-in', origin: 'center' };
 		case EFFECT_SCALE:
 			// Pronounced zoom with overshoot so it reads apart from Fade.
 			return {
-				inFrom: 'transform: scale(0.6); opacity: 0;',
-				inTo: 'transform: scale(1); opacity: 1;',
-				outFrom: 'transform: scale(1); opacity: 1;',
-				outTo: 'transform: scale(0.6); opacity: 0;',
-				inEasing: 'cubic-bezier(0.34, 1.56, 0.64, 1)',
-				outEasing: 'cubic-bezier(0.5, 0, 0.75, 0)',
-				origin: cornerOrigin(position),
+				from: 'transform: scale(0.6); opacity: 0;', to: 'transform: scale(1); opacity: 1;',
+				inEasing: 'cubic-bezier(0.34, 1.56, 0.64, 1)', outEasing: 'cubic-bezier(0.5, 0, 0.75, 0)', origin: cornerOrigin(position),
 			};
 		case EFFECT_BOUNCE:
-			// Same travel as slide but an overshoot easing for a springy entrance.
 			return {
-				inFrom: `transform: ${off}; opacity: 0;`,
-				inTo: 'transform: translateY(0); opacity: 1;',
-				outFrom: 'transform: translateY(0); opacity: 1;',
-				outTo: `transform: ${off}; opacity: 0;`,
-				inEasing: 'cubic-bezier(0.34, 1.56, 0.64, 1)',
-				outEasing: 'cubic-bezier(0.4, 0, 0.6, 1)',
-				origin: 'center',
+				from: `transform: ${off}; opacity: 0;`, to: 'transform: none; opacity: 1;',
+				inEasing: 'cubic-bezier(0.34, 1.56, 0.64, 1)', outEasing: 'cubic-bezier(0.4, 0, 0.6, 1)', origin: 'center',
 			};
-		default: // EFFECT_SLIDE
+		case EFFECT_SLIDE:
 			return {
-				inFrom: `transform: ${off}; opacity: 0;`,
-				inTo: 'transform: translateY(0); opacity: 1;',
-				outFrom: 'transform: translateY(0); opacity: 1;',
-				outTo: `transform: ${off}; opacity: 0;`,
-				inEasing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-				outEasing: 'cubic-bezier(0.4, 0, 0.6, 1)',
-				origin: 'center',
+				from: `transform: ${off};`, to: 'transform: none;',
+				inEasing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', outEasing: 'cubic-bezier(0.4, 0, 0.6, 1)', origin: 'center',
+			};
+		default: // EFFECT_SLIDE_FADE
+			return {
+				from: `transform: ${off}; opacity: 0;`, to: 'transform: none; opacity: 1;',
+				inEasing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', outEasing: 'cubic-bezier(0.4, 0, 0.6, 1)', origin: 'center',
 			};
 	}
 }
 
-// Targets html (not body) so the whole document animates without a ghost frame.
-function injectAnimationCss(win: any, effect: string, position: number, direction: string): void {
+const STYLE_ATTR = 'data-kitsune';
+
+/** The entry runs once `kitsune-in` is added (when Steam shows the window), the exit
+ *  with `kitsune-exiting`. Targets html (not body) so the whole document animates
+ *  without a ghost frame. */
+function injectAnimationCss(win: any, effect: string, position: number, direction: string, ms: number): void {
 	const doc = win.document;
-	if (!doc) return;
+	if (!doc || doc.querySelector(`style[${STYLE_ATTR}]`)) return;
 	const k = keyframesFor(effect, position, direction);
-	const css = `
-		@keyframes kitsune-toast-in {
-			from { ${k.inFrom} }
-			to   { ${k.inTo} }
-		}
-		@keyframes kitsune-toast-out {
-			from { ${k.outFrom} }
-			to   { ${k.outTo} }
-		}
-		html {
-			transform-origin: ${k.origin};
-			animation: kitsune-toast-in ${ANIM_DURATION_MS}ms ${k.inEasing} both;
-		}
-		html.kitsune-exiting {
-			animation: kitsune-toast-out ${ANIM_DURATION_MS}ms ${k.outEasing} both;
-		}
+	const style = doc.createElement('style');
+	style.setAttribute(STYLE_ATTR, 'animation');
+	style.textContent = `
+		@keyframes kitsune-toast-in { from { ${k.from} } to { ${k.to} } }
+		@keyframes kitsune-toast-out { from { ${k.to} } to { ${k.from} } }
+		html { transform-origin: ${k.origin}; }
+		html.kitsune-in { animation: kitsune-toast-in ${ms}ms ${k.inEasing} both; }
+		html.kitsune-exiting { animation: kitsune-toast-out var(--kitsune-exit-ms, ${ms}ms) ${k.outEasing} both; }
 		html, body { background: transparent !important; }
 	`;
-	const style = doc.createElement('style');
-	style.setAttribute('data-kitsune', 'animation');
-	style.textContent = css;
 	(doc.head || doc.documentElement).appendChild(style);
 }
 
-function triggerExitAnim(win: any): void {
+function removeAnimationCss(win: any): void {
 	try {
-		win.document?.documentElement?.classList?.add('kitsune-exiting');
+		const doc = win.document;
+		doc?.querySelector(`style[${STYLE_ATTR}]`)?.remove();
+		doc?.documentElement?.classList?.remove('kitsune-in', 'kitsune-exiting');
 	} catch (_e) { /* doc may be gone */ }
 }
 
+// --- Steam's toast notifications (for each toast's real duration) --------------------------
 
-function handlePopupCreated(popup: SteamPopup): void {
-	const name = popup.window?.name;
-	if (!name || name.indexOf('notificationtoasts_') !== 0) return;
-	lastToastAt = Date.now();
-	if (!current.enabled) return;
+// Steam's toast stack pops notifications out of the store before creating their windows;
+// keep the popped ones by id so a window can find its nToastDurationMS.
+const popped = new Map<string, { n: any; at: number }>();
 
-	const win: any = popup.window;
-	if (!win) return;
+function installPopHook(attempt = 0): void {
+	if (!alive()) return;
+	const store = (window as any).NotificationStore;
+	const proto = store && Object.getPrototypeOf(store);
+	if (!proto || typeof proto.PopNextToastNotification !== 'function') {
+		if (attempt < HOOK_RETRY_LIMIT) setTimeout(() => installPopHook(attempt + 1), HOOK_RETRY_MS);
+		else dlog('PopNextToastNotification not found; toasts use the default duration');
+		return;
+	}
+	const ok = patchMethod(proto, 'PopNextToastNotification', (orig, live) => function (this: any, ...args: any[]) {
+		const n = orig.apply(this, args);
+		if (live() && n && n.notificationID !== undefined) {
+			const now = Date.now();
+			popped.set(String(n.notificationID), { n, at: now });
+			for (const [k, v] of popped) if (now - v.at > POPPED_TTL_MS) popped.delete(k);
+		}
+		return n;
+	});
+	dlog(ok ? 'toast pop hook installed' : 'toast pop hook could not be patched');
+}
 
-	const sc = win.SteamClient;
-	if (!sc?.Window?.MoveTo) {
+// --- Kitsune Trophy Toasts coordination ----------------------------------------------------
+
+/** True when Kitsune Trophy Toasts has taken this toast window over (it draws its own
+ *  card and positions the window itself). Asks its API when it has one, otherwise
+ *  looks for the style it injects into windows it owns. */
+function trophyOwnsPopup(win: any, name: string): boolean {
+	try {
+		const api = (window as any).__kitsuneTrophyToasts;
+		if (api && typeof api.ownsPopup === 'function') return !!api.ownsPopup(name);
+		return !!win?.document?.getElementById?.('ktt-style');
+	} catch (_e) {
+		return false;
+	}
+}
+
+// --- per-toast lifecycle -----------------------------------------------------------------
+
+interface ActiveToast { cleanup: () => void; }
+const active = new Map<string, ActiveToast>();
+
+function handlePopupCreated(popup: any): void {
+	const win: any = popup?.window;
+	const name: string = win?.name || '';
+	const m = TOAST_NAME_RE.exec(name);
+	if (!m) return;
+	state.lastToastAt = Date.now();
+	if (!state.current.enabled || active.has(name)) return;
+	if (trophyOwnsPopup(win, name)) {
+		dlog(`toast ${name} belongs to Kitsune Trophy Toasts; left alone`);
+		return;
+	}
+
+	const sc = win.SteamClient?.Window;
+	if (!sc || typeof sc.MoveTo !== 'function') {
 		dlog(`no SteamClient.Window.MoveTo on toast ${name}`);
 		return;
 	}
 
+	const id = m[2];
 	const slot = claimSlot(name);
-	dlog(`toast ${name} hooked into slot ${slot}`);
-
-	// During exit the hook returns the animated point so the backdrop moves too.
+	const restores: (() => void)[] = [];
+	const timers: number[] = [];
+	let finished = false;
+	let handedOff = false;
+	let dpi: unknown = defaultDpi ?? false;
+	let shownAt = 0;
+	let exitStarted = false;
 	let exitAnimating = false;
 	let exitX = 0;
 	let exitY = 0;
 
-	const baseTarget = () => computeTargetXY(win, current, slot);
-	const targetFor = () => {
-		const t = baseTarget();
-		return exitAnimating ? { x: exitX, y: exitY } : t;
+	const later = (fn: () => void, ms: number) => { timers.push(window.setTimeout(fn, Math.max(0, ms))); };
+	const baseTarget = () => computeTargetXY(win, state.current, slot);
+	const targetFor = () => (exitAnimating ? { x: exitX, y: exitY } : baseTarget());
+
+	// Snapshot before hooking: drives our own moves without recursing through the hook.
+	const rawMove = sc.MoveTo.bind(sc);
+	const moveRaw = (x: number, y: number) => { try { rawMove(x, y, dpi); } catch (_e) { /* window gone */ } };
+
+	/** Trophy Toasts took the window over after us: step aside for good. */
+	const steppedAside = (): boolean => {
+		if (handedOff) return true;
+		if (!trophyOwnsPopup(win, name)) return false;
+		handedOff = true;
+		removeAnimationCss(win);
+		dlog(`toast ${name} taken over by Kitsune Trophy Toasts; stepping aside`);
+		return true;
 	};
 
-	// Snapshot the original before we replace it - needed to drive the rAF
-	// exit slide without recursing through our own hook.
-	const origMoveToRaw: ((x: number, y: number, scale: boolean) => unknown) | null =
-		typeof sc.Window.MoveTo === 'function' ? sc.Window.MoveTo.bind(sc.Window) : null;
+	const cleanup = () => {
+		if (finished) return;
+		finished = true;
+		for (const t of timers.splice(0)) clearTimeout(t);
+		for (const r of restores.splice(0).reverse()) { try { r(); } catch (_e) { /* ignore */ } }
+		releaseSlot(name);
+		active.delete(name);
+	};
+	active.set(name, { cleanup });
 
-	// 3rd arg `applyBrowserScaleOrDPIValue` is required; pass through what
-	// Steam sent (or false if the caller only sent x, y).
-	try {
-		if (origMoveToRaw) {
-			sc.Window.MoveTo = (_a: number, _b: number, ...rest: unknown[]) => {
-				const t = targetFor();
-				return origMoveToRaw(t.x, t.y, rest.length > 0 ? (rest[0] as boolean) : false);
-			};
-		}
-	} catch (e) { dlog(`MoveTo hook failed: ${(e as Error)?.message ?? e}`); }
-
-	try {
-		if (typeof sc.Window.MoveToLocation === 'function') {
-			const origMoveToLoc = sc.Window.MoveToLocation.bind(sc.Window);
-			sc.Window.MoveToLocation = (..._args: unknown[]) => {
-				const t = targetFor();
-				return origMoveToLoc(t.x, t.y);
-			};
-		}
-	} catch (e) { dlog(`MoveToLocation hook failed: ${(e as Error)?.message ?? e}`); }
-
-	// Initial move in case Steam already started positioning before our hook landed.
-	try {
+	// Every Steam-driven move lands on our spot; Steam's DPI argument is remembered and
+	// passed through on every move (it is the scale Steam's logical coordinates use).
+	const rMove = patchMethod(sc, 'MoveTo', (orig, live) => function (this: any, x: number, y: number, ...rest: unknown[]) {
+		if (rest.length) dpi = rest[0];
+		if (!live() || steppedAside()) return orig.call(this, x, y, ...rest);
 		const t = targetFor();
-		sc.Window.MoveTo(t.x, t.y, false);
-	} catch (e) { dlog(`initial MoveTo failed: ${(e as Error)?.message ?? e}`); }
+		return orig.call(this, t.x, t.y, dpi);
+	}, false);
+	if (rMove) restores.push(rMove);
+	else dlog(`MoveTo hook failed on ${name}`);
 
+	const rLoc = patchMethod(sc, 'MoveToLocation', (orig, live) => function (this: any, ...args: unknown[]) {
+		if (!live() || steppedAside()) return orig.apply(this, args);
+		const t = targetFor();
+		return orig.call(this, t.x, t.y);
+	}, false);
+	if (rLoc) restores.push(rLoc);
 
-	// Inject the slide-in keyframes (retry until the doc is ready).
+	// Animation CSS (retry until the document exists).
 	const tryInject = (attempts: number) => {
+		if (finished || handedOff) return;
 		if (win.document?.documentElement) {
-			injectAnimationCss(win, activeEffect(current), activePosition(current), activeSlideDirection(current));
+			injectAnimationCss(win, activeEffect(state.current), activePosition(state.current), activeSlideDirection(state.current), animMs(state.current));
 		} else if (attempts < DOC_READY_RETRY_LIMIT) {
 			setTimeout(() => tryInject(attempts + 1), DOC_READY_RETRY_MS);
 		}
 	};
 	tryInject(0);
+	restores.push(() => { if (!handedOff) removeAnimationCss(win); });
 
-	// CSS animates the content; the rAF loop slides the OS window in sync.
-	const runExitSlide = () => {
-		triggerExitAnim(win);
-		if (!origMoveToRaw) return;
+	// The exit: CSS animates the content; for travelling effects a rAF loop slides the OS
+	// window in sync, Fade/Scale park it off-screen once faded.
+	const runExit = (ms: number) => {
+		if (finished || handedOff || exitStarted) return;
+		exitStarted = true;
+		const settings = state.current;
+		const effect = activeEffect(settings);
+		const r = activeMonitorRect(win, settings);
+		const w = win.outerWidth || TOAST_W_FALLBACK;
+		const h = win.outerHeight || TOAST_H_FALLBACK;
+		const start = baseTarget();
+		try {
+			const el = win.document?.documentElement;
+			el?.style?.setProperty('--kitsune-exit-ms', `${ms}ms`);
+			el?.classList?.add('kitsune-exiting');
+			el?.classList?.remove('kitsune-in');
+		} catch (_e) { /* doc may be gone */ }
+		dlog(`toast ${name} exit (${ms} ms)`);
 
-		// Fade/Scale: park the window off-screen after the fade so the OS backdrop doesn't linger.
-		if (!effectMovesWindow(activeEffect(current))) {
-			const parkOffScreen = () => {
-				const start = baseTarget();
-				const r = activeMonitorRect(win, current);
-				const w = win.outerWidth || TOAST_W_FALLBACK;
-				const h = win.outerHeight || TOAST_H_FALLBACK;
-				// Park off a neighbor-free edge so the backdrop leaves without touching another screen.
+		if (!effectMovesWindow(effect)) {
+			later(() => {
+				if (finished) return;
+				// Park off a neighbour-free edge so the backdrop leaves without touching another screen.
 				let px = start.x;
 				let py = start.y;
 				if (!hasNeighbor(r, SLIDE_DOWN)) py = r.top + r.height + OFF_SCREEN_BUFFER;
@@ -393,30 +416,19 @@ function handlePopupCreated(popup: SteamPopup): void {
 				exitX = px;
 				exitY = py;
 				exitAnimating = true;
-				try { origMoveToRaw(exitX, exitY, false); } catch (_e) {}
-			};
-			setTimeout(parkOffScreen, ANIM_DURATION_MS);
+				moveRaw(exitX, exitY);
+			}, ms);
 			return;
 		}
 
-		const start = baseTarget();
-		const r = activeMonitorRect(win, current);
-		const w = win.outerWidth || TOAST_W_FALLBACK;
-		const h = win.outerHeight || TOAST_H_FALLBACK;
-		const pos = activePosition(current);
-		const isTop = pos === POSITION_TOP_RIGHT || pos === POSITION_TOP_LEFT;
-		let d = activeSlideDirection(current);
-		if (d !== SLIDE_LEFT && d !== SLIDE_RIGHT && d !== SLIDE_UP && d !== SLIDE_DOWN) d = isTop ? SLIDE_UP : SLIDE_DOWN;
-
-		// Off-screen end point relative to the active monitor.
+		const d = resolvedDirection(activePosition(settings), activeSlideDirection(settings));
 		let endX = start.x;
 		let endY = start.y;
 		if (d === SLIDE_LEFT) endX = r.left - w - OFF_SCREEN_BUFFER;
 		else if (d === SLIDE_RIGHT) endX = r.left + r.width + OFF_SCREEN_BUFFER;
 		else if (d === SLIDE_UP) endY = r.top - h - OFF_SCREEN_BUFFER;
-		else if (d === SLIDE_DOWN) endY = r.top + r.height + OFF_SCREEN_BUFFER;
-
-		// If a monitor sits in that direction, confine the slide to this screen (no bleed).
+		else endY = r.top + r.height + OFF_SCREEN_BUFFER;
+		// A monitor in that direction: confine the slide to this screen (no bleed).
 		if (hasNeighbor(r, d)) {
 			endX = Math.max(r.left, Math.min(endX, r.left + r.width - w));
 			endY = Math.max(r.top, Math.min(endY, r.top + r.height - h));
@@ -425,255 +437,175 @@ function handlePopupCreated(popup: SteamPopup): void {
 		exitX = start.x;
 		exitY = start.y;
 		exitAnimating = true;
-		const startedAt = (win as any).performance?.now?.() ?? Date.now();
+		const perf = win.performance && typeof win.performance.now === 'function' ? win.performance : performance;
+		const startedAt = perf.now();
+		const raf = (fn: () => void) => {
+			if (typeof win.requestAnimationFrame === 'function') win.requestAnimationFrame(fn);
+			else setTimeout(fn, FRAME_FALLBACK_MS);
+		};
 		const step = () => {
-			const now = (win as any).performance?.now?.() ?? Date.now();
-			const tProgress = Math.min((now - startedAt) / ANIM_DURATION_MS, 1);
-			const eased = 1 - Math.pow(1 - tProgress, 3);
+			if (finished) return;
+			const p = Math.min((perf.now() - startedAt) / ms, 1);
+			const eased = 1 - Math.pow(1 - p, 3);
 			exitX = Math.round(start.x + (endX - start.x) * eased);
 			exitY = Math.round(start.y + (endY - start.y) * eased);
-			try { origMoveToRaw(exitX, exitY, false); } catch (_e) {}
-			if (tProgress < 1) {
-				(win as any).requestAnimationFrame?.(step) ?? setTimeout(step, FRAME_FALLBACK_MS);
-			}
+			moveRaw(exitX, exitY);
+			if (p < 1) raf(step);
 		};
-		(win as any).requestAnimationFrame?.(step) ?? setTimeout(step, FRAME_FALLBACK_MS);
+		raf(step);
 	};
 
-	setTimeout(runExitSlide, TOAST_LIFETIME_MS - ANIM_DURATION_MS);
+	/** Schedule the exit so it ends exactly when Steam hides the window. */
+	const scheduleExit = () => {
+		const ms = animMs(state.current);
+		const n = popped.get(id)?.n;
+		const resolved = typeof n?.fnNotificationResolved === 'function' ? n.fnNotificationResolved : null;
+		if (resolved) {
+			// Ends when the notification resolves (unknown time): watch it, and fit the
+			// exit into Steam's fade-out.
+			const poll = () => {
+				if (finished || exitStarted) return;
+				let done = false;
+				try { done = !!resolved(); } catch (_e) { done = false; }
+				if (done) runExit(Math.min(ms, STEAM_FADE_OUT_MS));
+				else later(poll, RESOLVED_POLL_MS);
+			};
+			later(poll, STEAM_FADE_IN_MS);
+			return;
+		}
+		const duration = typeof n?.nToastDurationMS === 'number' && n.nToastDurationMS > 0 ? n.nToastDurationMS : STEAM_DEFAULT_TOAST_MS;
+		const hideIn = STEAM_FADE_IN_MS + duration + STEAM_FADE_OUT_MS;
+		const exitIn = Math.max(hideIn - ms, Math.min(ms, hideIn / 2));
+		const exitMs = Math.min(ms, hideIn - exitIn);
+		dlog(`toast ${name} shown; duration ${duration} ms${n ? '' : ' (default)'}, exit in ${exitIn} ms`);
+		later(() => runExit(exitMs), exitIn);
+	};
+
+	const onShown = () => {
+		if (shownAt || finished) return;
+		shownAt = Date.now();
+		if (!handedOff) {
+			try { win.document?.documentElement?.classList?.add('kitsune-in'); } catch (_e) { /* ignore */ }
+		}
+		scheduleExit();
+	};
+
+	// The window is created hidden; Steam shows it when the toast really starts (after
+	// BReadyToShowToast lets it), which is when the entry animation and the clock start.
+	const rShow = patchMethod(sc, 'ShowWindow', (orig, live) => function (this: any, ...args: unknown[]) {
+		if (live()) { try { onShown(); } catch (e) { dlog(`onShown failed: ${errText(e)}`); } }
+		return orig.apply(this, args);
+	}, false);
+	if (rShow) restores.push(rShow);
+	// No ShowWindow seen (hook missing, or Steam showed it another way): start anyway.
+	later(onShown, rShow ? SHOW_FALLBACK_MS : 0);
+
+	dlog(`toast ${name} hooked into slot ${slot}`);
 }
 
-function handlePopupDestroyed(popup: SteamPopup): void {
-	const name = popup.window?.name;
-	if (!name || name.indexOf('notificationtoasts_') !== 0) return;
+function handlePopupDestroyed(popup: any): void {
+	const name: string = popup?.window?.name || popup?.m_strName || '';
+	if (!TOAST_NAME_RE.test(name)) return;
+	active.get(name)?.cleanup();
 	releaseSlot(name);
 }
 
-function installHook(attempt: number = 0): void {
-	const mgr: SteamPopupManager | undefined = Reflect.get(globalThis, 'g_PopupManager');
-	if (!mgr) {
-		if (attempt < HOOK_RETRY_LIMIT) {
-			setTimeout(() => installHook(attempt + 1), HOOK_RETRY_MS);
-		} else {
-			dlog('g_PopupManager never appeared');
-		}
+onTeardown(() => { for (const t of [...active.values()]) t.cleanup(); });
+
+// --- registration --------------------------------------------------------------------------
+
+const unregister = (h: any) => { try { (h?.Unregister ?? h?.unregister)?.call(h); } catch (_e) { /* ignore */ } };
+
+function installPopupHooks(attempt = 0): void {
+	if (!alive()) return;
+	const mgr: any = (window as any).g_PopupManager;
+	if (!mgr?.AddPopupCreatedCallback) {
+		if (attempt < HOOK_RETRY_LIMIT) setTimeout(() => installPopupHooks(attempt + 1), HOOK_RETRY_MS);
+		else dlog('g_PopupManager never appeared');
 		return;
 	}
 	try {
-		mgr.AddPopupCreatedCallback(handlePopupCreated);
-		mgr.AddPopupDestroyedCallback(handlePopupDestroyed);
-		dlog('callbacks registered');
+		const created = mgr.AddPopupCreatedCallback(handlePopupCreated);
+		onTeardown(() => unregister(created));
+		const destroyed = mgr.AddPopupDestroyedCallback?.(handlePopupDestroyed);
+		onTeardown(() => unregister(destroyed));
+		dlog('popup callbacks registered');
 	} catch (e) {
-		dlog(`callback registration failed: ${(e as Error)?.message ?? e}`);
+		dlog(`popup callback registration failed: ${errText(e)}`);
 	}
 }
 
-interface AppLifetimeNotification { unAppID: number; bRunning: boolean; }
+const FRIEND_REFRESH_SUPPRESS_MS = 5000;
 
-// Track running games so `activePosition` can swap to the overlay profile.
-function installGameLifecycleHook(attempt: number = 0): void {
-	const sc: any = Reflect.get(globalThis, 'SteamClient');
+/** Track running games so the in-game profile applies while one runs. */
+function installGameLifecycleHook(attempt = 0): void {
+	if (!alive()) return;
+	const sc: any = (window as any).SteamClient;
 	const reg = sc?.GameSessions?.RegisterForAppLifetimeNotifications;
 	if (typeof reg !== 'function') {
-		if (attempt < HOOK_RETRY_LIMIT) {
-			setTimeout(() => installGameLifecycleHook(attempt + 1), HOOK_RETRY_MS);
-		} else {
-			dlog('GameSessions.RegisterForAppLifetimeNotifications never appeared');
-		}
+		if (attempt < HOOK_RETRY_LIMIT) setTimeout(() => installGameLifecycleHook(attempt + 1), HOOK_RETRY_MS);
+		else dlog('GameSessions.RegisterForAppLifetimeNotifications never appeared');
 		return;
 	}
+	// A game may already be running when the plugin loads.
 	try {
-		reg.call(sc.GameSessions, (n: AppLifetimeNotification) => {
-			// A game opening/closing makes Steam re-fire friend status sounds in bulk; mute them briefly.
-			friendSuppressUntil = Date.now() + FRIEND_REFRESH_SUPPRESS_MS;
-			if (n.bRunning) {
-				gamesRunning++;
-				dlog(`game ${n.unAppID} started, running=${gamesRunning}`);
-			} else if (gamesRunning > 0) {
-				gamesRunning--;
-				dlog(`game ${n.unAppID} ended, running=${gamesRunning}`);
-			}
+		const running = (window as any).SteamUIStore?.RunningApps;
+		if (Array.isArray(running)) state.gamesRunning = running.length;
+	} catch (_e) { /* starts at 0 */ }
+	try {
+		const h = reg.call(sc.GameSessions, (n: { unAppID: number; bRunning: boolean }) => {
+			// A game opening/closing makes Steam re-fire friend status sounds in bulk.
+			state.friendSuppressUntil = Date.now() + FRIEND_REFRESH_SUPPRESS_MS;
+			if (n.bRunning) state.gamesRunning++;
+			else if (state.gamesRunning > 0) state.gamesRunning--;
+			dlog(`game ${n.unAppID} ${n.bRunning ? 'started' : 'ended'}, running=${state.gamesRunning}`);
 		});
-		dlog('game lifecycle hook registered');
+		onTeardown(() => unregister(h));
+		dlog(`game lifecycle hook registered (running=${state.gamesRunning})`);
 	} catch (e) {
-		dlog(`game lifecycle hook failed: ${(e as Error)?.message ?? e}`);
+		dlog(`game lifecycle hook failed: ${errText(e)}`);
 	}
 }
 
-// Custom notification sounds: intercept Steam's nav-sound dispatcher and play our
-// own audio per toast category, suppressing the default for that category.
-const soundCache: Record<string, HTMLAudioElement> = {};
+// --- startup ---------------------------------------------------------------------------------
 
-function soundCategoryFor(PN: any, type: any): string | null {
-	if (type === PN.ToastAchievement) return SOUND_CAT_ACHIEVEMENT;
-	if (type === PN.ToastMisc || type === PN.ToastMiscShort) return SOUND_CAT_GENERAL;
-	if (type === PN.Screenshot) return SOUND_CAT_SCREENSHOT;
-	// Messages are handled via PlayAudioURL (their sound can fire before the toast).
-	return null;
-}
+// One-time: drop stale sound data URIs cached in localStorage by older builds.
+try { Object.keys(localStorage).filter((k) => k.indexOf('kitsune_sound_') === 0).forEach((k) => localStorage.removeItem(k)); } catch (_e) { /* ignore */ }
 
-// Kitsune Trophy Toasts (another Millennium plugin) replaces achievement toasts and
-// plays its own sound; it exposes whether it currently owns the achievement sound.
-function trophyToastsOwnsSound(): boolean {
-	try {
-		const api = (window as any).__kitsuneTrophyToasts;
-		return !!(api && typeof api.handlesAchievementSound === 'function' && api.handlesAchievementSound());
-	} catch (_e) {
-		return false;
-	}
-}
+// Steam syncs friend statuses at startup and replays their sounds; mute that burst.
+state.friendSuppressUntil = Date.now() + FRIEND_REFRESH_SUPPRESS_MS;
 
-// `cat` is a resolved category (desktop base id, or 'ig_'-prefixed for in-game).
-function hasCustomSound(cat: string): boolean {
-	if (!current.customSoundsEnabled) return false;
-	return !!(current as any)[soundSettingKey(cat)];
-}
+const applySettings = (s: Settings) => { state.current = s; reloadSounds(); };
+setReloadHandler(applySettings);
+onTeardown(subscribeSettings(applySettings));
 
-// Debounce so the two hooks (PlayNavSound + PlayAudioURL) can't double-fire one toast.
-const lastPlayed: Record<string, number> = {};
-
-// Volume (0..1) for a resolved category.
-function activeVolume(cat: string): number {
-	const v = (current as any)[soundVolumeKey(cat)];
-	return Math.max(0, Math.min(1, (typeof v === 'number' ? v : 100) / 100));
-}
-
-async function playCustomSound(category: string): Promise<void> {
-	const now = Date.now();
-	const isFriend = category.indexOf('friend') !== -1;
-	const cooldown = isFriend ? 1500 : 300;
-	if (lastPlayed[category] && now - lastPlayed[category] < cooldown) return;
-	lastPlayed[category] = now;
-	try {
-		let audio = soundCache[category];
-		if (!audio) {
-			const uri = await getSoundDataUri(category);
-			if (!uri) return;
-			audio = new Audio(uri);
-			soundCache[category] = audio;
-		}
-		audio.currentTime = 0;
-		audio.volume = activeVolume(category);
-		audio.play().catch(() => {});
-	} catch (_e) {}
-}
-
-// Message toasts can play their sound directly via PlayAudioURL, bypassing PlayNavSound.
-const MESSAGE_SOUND_RE = /steam_at_mention|steam_chatroom_notification|ui_steam_message|message_old/i;
-const FRIEND_ONLINE_RE = /smoother_friend_online|friend_online/i;
-const FRIEND_INGAME_RE = /smoother_friend_join|friend_join/i;
-// Friend/message sounds play via AudioPlaybackManager.PlayAudioURL directly, and there are
-// several manager instances - hook PlayAudioURL on every export that exposes it.
-let audioUrlHookInstalled = false;
-function installAudioUrlHook(attempt: number = 0): void {
-	if (audioUrlHookInstalled) return;
-	let count = 0;
-	const wrap = (target: any): boolean => {
-		if (!target || typeof target.PlayAudioURL !== 'function' || target.__kitsuneAudioHooked) return false;
-		const orig = target.PlayAudioURL;
-		target.PlayAudioURL = function (url: any, ...rest: any[]) {
-			try {
-				if (typeof url === 'string' && MESSAGE_SOUND_RE.test(url)) {
-					const rc = soundCatForProfile(SOUND_CAT_MESSAGE, useOverlayProfile(current));
-					if (hasCustomSound(rc)) {
-						// Always suppress Steam's default; the message sound can fire just before the
-						// toast. Play custom only if a toast shows around now (none at login -> stay silent).
-						const t0 = Date.now();
-						if (t0 - lastToastAt < TOAST_SOUND_WINDOW_MS) playCustomSound(rc);
-						else setTimeout(() => { if (lastToastAt >= t0) playCustomSound(rc); }, 600);
-						return;
-					}
-				}
-				// Friend status sounds play without a toast (so they are not toast-gated), but Steam
-				// re-fires them in bulk on game open/close - swallow that window.
-				if (typeof url === 'string') {
-					const fbase = FRIEND_INGAME_RE.test(url) ? SOUND_CAT_FRIEND_INGAME
-						: FRIEND_ONLINE_RE.test(url) ? SOUND_CAT_FRIEND_ONLINE : null;
-					if (fbase) {
-						const rc = soundCatForProfile(fbase, useOverlayProfile(current));
-						if (hasCustomSound(rc)) {
-							if (Date.now() < friendSuppressUntil) return;
-							playCustomSound(rc);
-							return;
-						}
-					}
-				}
-			} catch (_e) {}
-			return orig.apply(this, [url, ...rest]);
-		};
-		target.__kitsuneAudioHooked = true;
-		return true;
-	};
-	try {
-		for (const m of (modules as Map<string, any>).values()) {
-			for (const mod of [m && m.default, m]) {
-				if (!mod || typeof mod !== 'object') continue;
-				for (const name in mod) {
-					let exp: any;
-					try { exp = mod[name]; } catch (_e) { continue; }
-					if (!exp) continue;
-					// Instance/singleton with PlayAudioURL, or a class whose prototype has it.
-					if (typeof exp === 'object' && wrap(exp)) count++;
-					else if (typeof exp === 'function' && exp.prototype && wrap(exp.prototype)) count++;
-				}
-			}
-		}
-	} catch (_e) {}
-	if (count > 0) { audioUrlHookInstalled = true; dlog('audio url hooks installed: ' + count); }
-	else if (attempt < HOOK_RETRY_LIMIT) setTimeout(() => installAudioUrlHook(attempt + 1), HOOK_RETRY_MS);
-	else dlog('audio url hook: no PlayAudioURL export found');
-}
-
-let soundHookInstalled = false;
-function installSoundHook(attempt: number = 0): void {
-	if (soundHookInstalled) return;
-	const mgr: any = findModuleExport((e: any) => e && typeof e.PlayNavSound === 'function' && typeof e.RegisterCallbackOnPlaySound === 'function');
-	const PN: any = findModuleExport((e: any) => e && e.ToastAchievement !== undefined && e.ToastMisc !== undefined);
-	if (!mgr || !PN || typeof mgr.PlayNavSound !== 'function') {
-		if (attempt < HOOK_RETRY_LIMIT) setTimeout(() => installSoundHook(attempt + 1), HOOK_RETRY_MS);
-		else dlog('sound manager / PN enum not found');
-		return;
-	}
-	const orig = mgr.PlayNavSound.bind(mgr);
-	mgr.PlayNavSound = (type: any, mode: any) => {
-		try {
-			const base = soundCategoryFor(PN, type);
-			if (base === SOUND_CAT_ACHIEVEMENT && trophyToastsOwnsSound()) {
-				// Kitsune Trophy Toasts is playing its own sound for this unlock (and already
-				// skips Steam's). If its sound fails it replays Steam's path, landing here again
-				// with the claim released, so ours still plays as the fallback.
-				dlog('achievement sound left to Kitsune Trophy Toasts');
-				return;
-			}
-			if (base) {
-				const rc = soundCatForProfile(base, useOverlayProfile(current));
-				if (hasCustomSound(rc)) { playCustomSound(rc); return; }
-			}
-		} catch (_e) {}
-		return orig(type, mode);
-	};
-	soundHookInstalled = true;
-	dlog('sound hook installed');
-}
-
-// One-time: drop stale sound data URIs cached in localStorage by older builds (now disk is the source).
-try { Object.keys(localStorage).filter((k) => k.indexOf('kitsune_sound_') === 0).forEach((k) => localStorage.removeItem(k)); } catch (_e) {}
-
-// Steam syncs friend statuses at startup and replays their sounds; mute that initial burst.
-friendSuppressUntil = Date.now() + FRIEND_REFRESH_SUPPRESS_MS;
-
-// Install sound hooks after settings load so debug logging is available during install.
-loadSettings().then((s) => { current = s; installSoundHook(); installAudioUrlHook(); });
-// Drop cached Audio so a freshly picked sound is reloaded.
-subscribeSettings((s) => { current = s; for (const k of Object.keys(soundCache)) delete soundCache[k]; });
-installHook();
+void initLanguage();
+// Sound hooks after settings load, so debug logging is available while they install.
+loadSettings().then((s) => {
+	if (!alive()) return;
+	applySettings(s);
+	dlog(`v${PLUGIN_VERSION} loaded (in game: ${isInGame()})`);
+	installSoundHooks();
+});
+installPopHook();
+installPopupHooks();
 installGameLifecycleHook();
-// Enumerate monitors once at startup (native call - avoid running it repeatedly, especially
-// while a game is changing the display mode, which can crash the enumeration).
 refreshMonitors();
+refreshDefaultDpi();
+
+(window as any).__kitsuneNotifications = {
+	version: PLUGIN_VERSION,
+	teardown: teardownAll,
+	test: sendTestNotification,
+	state: () => ({ settings: state.current, gamesRunning: state.gamesRunning, active: [...active.keys()], slots: [...slots], defaultDpi }),
+};
+onTeardown(() => { try { delete (window as any).__kitsuneNotifications; } catch (_e) { /* ignore */ } });
+
+const SettingsIcon = (IconsModule as any)?.Settings;
 
 export default definePlugin(() => ({
 	title: 'Kitsune Notifications',
-	icon: <IconsModule.Settings />,
+	icon: SettingsIcon ? <SettingsIcon /> : <span>🔔</span>,
 	content: <SettingsPanel />,
+	onDismount() { teardownAll(); },
 }) as any);

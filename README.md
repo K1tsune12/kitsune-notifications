@@ -6,11 +6,14 @@ A Millennium plugin that moves Steam's notification popups to the screen corner 
 - Pick any corner: top-right, top-left, bottom-right, bottom-left.
 - Set the margin on each side.
 - Stacks multiple notifications neatly instead of overlapping them.
-- Entry/exit animations: slide, fade, scale or bounce, with a choosable slide direction.
+- Entry/exit animations: slide, slide + fade, fade, scale or bounce, with a choosable slide direction and duration. The exit is timed to the toast's real end.
 - Optional separate position and animation for when you are in a game.
 - Choose which monitor toasts appear on (per profile), with the animation confined to that screen.
 - Custom sounds per notification type (messages, general, achievements, screenshots, friend online, friend in-game), each with its own volume.
-- Separate sound sets for desktop and in-game.
+- Separate sound sets for desktop and in-game, and a master volume.
+- Send test notification button.
+- English and Brazilian Portuguese (follows Steam's language, or pick one).
+- If the plugin's backend is not running, your last saved settings keep working (and the panel says so).
 
 ## Install
 You need [Millennium](https://steambrew.app) installed first.
@@ -33,9 +36,10 @@ You need [Millennium](https://steambrew.app) installed first.
 3. Restart Steam and enable it in Millennium > Plugins.
 
 ## Configure
-Open Millennium, go to Plugins, find Kitsune Notifications and click Configure. There are four sections: General (desktop position, animation and margins), In-game (optional separate profile while a game runs), Sounds (custom audio per notification type), and Advanced (debug logging and a check for updates button). Changes save automatically.
+Open Millennium, go to Plugins, find Kitsune Notifications and click Configure. There are four sections: General (desktop position, animation, duration, margins and a test button), In-game (optional separate profile while a game runs), Sounds (custom audio per notification type and a master volume), and Advanced (debug logging, language and a check for updates button). Changes save automatically.
 
 ## Changelog
+- v0.10.0 - Works with the new Steam client: custom sounds now follow Steam's notification type (with the old hooks only as fallbacks), the exit animation is timed to the toast's real end, and every window move passes Steam's DPI. Your last good settings are kept locally and used if the backend is not running, instead of the defaults. Skips toasts that Kitsune Trophy Toasts has taken over. New: Send test notification button, animation duration, Slide + fade effect (the old Slide look; Slide is now a pure slide), master volume, and pt-BR translation with a language choice. Hooks unload safely.
 - v0.9.2 - When Kitsune Trophy Toasts plays its own achievement sound, the custom achievement sound here is skipped, so only one plays. If its sound fails, this one plays instead.
 - v0.9.1 - Check for updates button in the Advanced section.
 - v0.9.0 - Choose which monitor toasts appear on (per profile), and keep the entry/exit animation on the active screen. Cross-scale monitors need a steam.exe DPI override (see the Monitor setting's note).

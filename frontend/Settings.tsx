@@ -1,12 +1,58 @@
 import {
-	callable,
+	DialogButton,
 	DialogControlsSection,
 	Dropdown,
 	DropdownItem,
+	Field,
 	type SingleDropdownOption,
 	SliderField,
 	ToggleField,
 } from '@steambrew/client';
+import {
+	ANIM_DURATION_MAX,
+	ANIM_DURATION_MIN,
+	DEFAULTS,
+	EFFECT_BOUNCE,
+	EFFECT_FADE,
+	EFFECT_SCALE,
+	EFFECT_SLIDE,
+	EFFECT_SLIDE_FADE,
+	POSITION_BOTTOM_LEFT,
+	POSITION_BOTTOM_RIGHT,
+	POSITION_TOP_LEFT,
+	POSITION_TOP_RIGHT,
+	type Settings,
+	type SettingsKey,
+	SLIDE_AUTO,
+	SLIDE_DOWN,
+	SLIDE_LEFT,
+	SLIDE_RIGHT,
+	SLIDE_UP,
+	SOUND_CAT_ACHIEVEMENT,
+	SOUND_CAT_FRIEND_INGAME,
+	SOUND_CAT_FRIEND_ONLINE,
+	SOUND_CAT_GENERAL,
+	SOUND_CAT_MESSAGE,
+	SOUND_CAT_SCREENSHOT,
+	soundCatForProfile,
+	soundSettingKey,
+	soundVolumeKey,
+} from './config';
+import { getLangSetting, type Key, LANGUAGE_NAMES, type Lang, type LangSetting, setLangSetting, steamLanguage, t, useLanguage } from './i18n';
+import {
+	clearSoundRaw,
+	fetchMonitors,
+	getSoundDataUri,
+	importSoundRaw,
+	isBackendOk,
+	loadSettings,
+	saveSettings,
+	subscribeBackend,
+	subscribeSettings,
+	SUPPORTED_SOUND_FORMATS,
+} from './store';
+import { invalidateSound } from './sound';
+import { sendTestNotification } from './testToast';
 import { UpdateCheckField } from './UpdateCheck';
 
 declare global {
@@ -27,262 +73,121 @@ declare global {
 }
 const { useState, useEffect } = window.SP_REACT;
 
-export const POSITION_BOTTOM_RIGHT = 0;
-export const POSITION_TOP_RIGHT = 1;
-export const POSITION_TOP_LEFT = 2;
-export const POSITION_BOTTOM_LEFT = 3;
+const opts = <T,>(list: { data: T; label: Key }[]) => list.map((o) => ({ data: o.data, label: t(o.label) }));
 
-export const EFFECT_SLIDE = 'slide';
-export const EFFECT_FADE = 'fade';
-export const EFFECT_SCALE = 'scale';
-export const EFFECT_BOUNCE = 'bounce';
-
-export const SLIDE_AUTO = 'auto';
-export const SLIDE_UP = 'up';
-export const SLIDE_DOWN = 'down';
-export const SLIDE_LEFT = 'left';
-export const SLIDE_RIGHT = 'right';
-
-export const SOUND_CAT_MESSAGE = 'message';
-export const SOUND_CAT_GENERAL = 'general';
-export const SOUND_CAT_ACHIEVEMENT = 'achievement';
-export const SOUND_CAT_FRIEND_ONLINE = 'friend_online';
-export const SOUND_CAT_FRIEND_INGAME = 'friend_ingame';
-export const SOUND_CAT_SCREENSHOT = 'screenshot';
-
-export const SUPPORTED_SOUND_FORMATS = 'MP3, WAV, OGG, M4A, FLAC, Opus';
-const SOUND_MIME: Record<string, string> = {
-	mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', flac: 'audio/flac', opus: 'audio/ogg',
-};
-
-export const DEFAULTS = {
-	enabled: true,
-	position: POSITION_TOP_RIGHT,
-	monitorIndex: -1,
-	effect: EFFECT_SLIDE,
-	slideDirection: SLIDE_AUTO,
-	marginTopPx: 16,
-	marginRightPx: 16,
-	marginBottomPx: 16,
-	marginLeftPx: 16,
-	debugMode: false,
-	overlayEnabled: false,
-	overlayPosition: POSITION_TOP_RIGHT,
-	overlayMonitorIndex: -1,
-	overlayEffect: EFFECT_SLIDE,
-	overlaySlideDirection: SLIDE_AUTO,
-	overlayMarginTopPx: 16,
-	overlayMarginRightPx: 16,
-	overlayMarginBottomPx: 16,
-	overlayMarginLeftPx: 16,
-	customSoundsEnabled: false,
-	soundFileMessage: '',
-	soundFileGeneral: '',
-	soundFileAchievement: '',
-	soundFileFriendOnline: '',
-	soundFileFriendInGame: '',
-	soundFileScreenshot: '',
-	overlaySoundFileMessage: '',
-	overlaySoundFileGeneral: '',
-	overlaySoundFileAchievement: '',
-	overlaySoundFileFriendOnline: '',
-	overlaySoundFileFriendInGame: '',
-	overlaySoundFileScreenshot: '',
-	soundVolumeMessage: 100,
-	soundVolumeGeneral: 100,
-	soundVolumeAchievement: 100,
-	soundVolumeFriendOnline: 100,
-	soundVolumeFriendInGame: 100,
-	soundVolumeScreenshot: 100,
-	overlaySoundVolumeMessage: 100,
-	overlaySoundVolumeGeneral: 100,
-	overlaySoundVolumeAchievement: 100,
-	overlaySoundVolumeFriendOnline: 100,
-	overlaySoundVolumeFriendInGame: 100,
-	overlaySoundVolumeScreenshot: 100,
-};
-
-export type Settings = typeof DEFAULTS;
-export type SettingsKey = keyof Settings;
-
-const POSITION_OPTIONS = [
-	{ data: POSITION_TOP_RIGHT, label: 'Top right' },
-	{ data: POSITION_TOP_LEFT, label: 'Top left' },
-	{ data: POSITION_BOTTOM_RIGHT, label: 'Bottom right' },
-	{ data: POSITION_BOTTOM_LEFT, label: 'Bottom left' },
+const POSITION_OPTIONS: { data: number; label: Key }[] = [
+	{ data: POSITION_TOP_RIGHT, label: 'pos.topRight' },
+	{ data: POSITION_TOP_LEFT, label: 'pos.topLeft' },
+	{ data: POSITION_BOTTOM_RIGHT, label: 'pos.bottomRight' },
+	{ data: POSITION_BOTTOM_LEFT, label: 'pos.bottomLeft' },
 ];
 
-const EFFECT_OPTIONS = [
-	{ data: EFFECT_SLIDE, label: 'Slide' },
-	{ data: EFFECT_FADE, label: 'Fade' },
-	{ data: EFFECT_SCALE, label: 'Scale' },
-	{ data: EFFECT_BOUNCE, label: 'Bounce' },
+const EFFECT_OPTIONS: { data: string; label: Key }[] = [
+	{ data: EFFECT_SLIDE_FADE, label: 'effect.slideFade' },
+	{ data: EFFECT_SLIDE, label: 'effect.slide' },
+	{ data: EFFECT_FADE, label: 'effect.fade' },
+	{ data: EFFECT_SCALE, label: 'effect.scale' },
+	{ data: EFFECT_BOUNCE, label: 'effect.bounce' },
 ];
 
-const SLIDE_DIRECTION_OPTIONS = [
-	{ data: SLIDE_AUTO, label: 'Auto (from corner)' },
-	{ data: SLIDE_UP, label: 'Up' },
-	{ data: SLIDE_DOWN, label: 'Down' },
-	{ data: SLIDE_LEFT, label: 'Left' },
-	{ data: SLIDE_RIGHT, label: 'Right' },
+const SLIDE_DIRECTION_OPTIONS: { data: string; label: Key }[] = [
+	{ data: SLIDE_AUTO, label: 'dir.auto' },
+	{ data: SLIDE_UP, label: 'dir.up' },
+	{ data: SLIDE_DOWN, label: 'dir.down' },
+	{ data: SLIDE_LEFT, label: 'dir.left' },
+	{ data: SLIDE_RIGHT, label: 'dir.right' },
 ];
 
-// Slide direction only affects effects that travel (Slide / Bounce).
+// Slide direction only affects effects that travel.
 const effectTravels = (effect: string): boolean =>
-	effect === EFFECT_SLIDE || effect === EFFECT_BOUNCE;
+	effect === EFFECT_SLIDE || effect === EFFECT_SLIDE_FADE || effect === EFFECT_BOUNCE;
 
 const SECTION_GENERAL = 'general';
 const SECTION_OVERLAY = 'overlay';
 const SECTION_SOUNDS = 'sounds';
 const SECTION_ADVANCED = 'advanced';
-const SECTION_OPTIONS = [
-	{ data: SECTION_GENERAL, label: 'General' },
-	{ data: SECTION_OVERLAY, label: 'In-game' },
-	{ data: SECTION_SOUNDS, label: 'Sounds' },
-	{ data: SECTION_ADVANCED, label: 'Advanced' },
+const SECTION_OPTIONS: { data: string; label: Key }[] = [
+	{ data: SECTION_GENERAL, label: 'section.general' },
+	{ data: SECTION_OVERLAY, label: 'section.overlay' },
+	{ data: SECTION_SOUNDS, label: 'section.sounds' },
+	{ data: SECTION_ADVANCED, label: 'section.advanced' },
 ];
-
-const loadSettingsRaw = callable<[], string>('LoadSettings');
-const saveSettingsRaw = callable<[{ payload: string }], string>('SaveSettings');
-const importSoundRaw = callable<[{ payload: string }], string>('ImportSound');
-const loadSoundRaw = callable<[{ payload: string }], string>('LoadSound');
-const clearSoundRaw = callable<[{ payload: string }], string>('ClearSound');
-const getMonitorsRaw = callable<[], string>('GetMonitors');
-
-export interface MonitorRect { left: number; top: number; width: number; height: number; }
-
-// Fetches the physical monitor list from the native backend.
-export async function fetchMonitors(): Promise<any[]> {
-	try {
-		const r = JSON.parse(await getMonitorsRaw());
-		return Array.isArray(r.monitors) ? r.monitors : [];
-	} catch (_e) { return []; }
-}
-
-// MoveTo uses logical (CSS) pixels, so convert the physical work area by the monitor's DPI scale.
-export function monitorLogicalRect(m: any): MonitorRect {
-	const scale = (m.dpi || 96) / 96;
-	return {
-		left: Math.round(m.workLeft / scale),
-		top: Math.round(m.workTop / scale),
-		width: Math.round((m.workRight - m.workLeft) / scale),
-		height: Math.round((m.workBottom - m.workTop) / scale),
-	};
-}
-
-const soundMime = (ext: string): string => SOUND_MIME[ext] || 'audio/mpeg';
-
-// A sound "category" is a base id (e.g. 'message') for the desktop profile, or the same id
-// prefixed with 'ig_' (e.g. 'ig_message') for the in-game profile. The string is also the disk
-// filename base, so the two profiles never collide.
-export const soundCatForProfile = (base: string, overlay: boolean): string => (overlay ? 'ig_' : '') + base;
-
-const SOUND_BASE_CAP: Record<string, string> = {
-	[SOUND_CAT_MESSAGE]: 'Message',
-	[SOUND_CAT_GENERAL]: 'General',
-	[SOUND_CAT_ACHIEVEMENT]: 'Achievement',
-	[SOUND_CAT_FRIEND_ONLINE]: 'FriendOnline',
-	[SOUND_CAT_FRIEND_INGAME]: 'FriendInGame',
-	[SOUND_CAT_SCREENSHOT]: 'Screenshot',
-};
-
-const soundCatParts = (category: string): { overlay: boolean; cap: string } => {
-	const overlay = category.indexOf('ig_') === 0;
-	const base = overlay ? category.slice(3) : category;
-	return { overlay, cap: SOUND_BASE_CAP[base] || 'General' };
-};
-
-export const soundSettingKey = (category: string): SettingsKey => {
-	const { overlay, cap } = soundCatParts(category);
-	return ((overlay ? 'overlaySoundFile' : 'soundFile') + cap) as SettingsKey;
-};
-
-export const soundVolumeKey = (category: string): SettingsKey => {
-	const { overlay, cap } = soundCatParts(category);
-	return ((overlay ? 'overlaySoundVolume' : 'soundVolume') + cap) as SettingsKey;
-};
-
-// Reads the stored file from disk each time so a replaced sound is never stale.
-export async function getSoundDataUri(category: string): Promise<string | null> {
-	try {
-		const r = JSON.parse(await loadSoundRaw({ payload: JSON.stringify({ category }) }));
-		if (r.found && r.data) return `data:${soundMime(r.ext)};base64,${r.data}`;
-	} catch (_e) {}
-	return null;
-}
-
-type Listener = (s: Settings) => void;
-const listeners = new Set<Listener>();
-export function subscribeSettings(cb: Listener): () => void {
-	listeners.add(cb);
-	return () => { listeners.delete(cb); };
-}
-
-// v0.1/v0.2 stored a single `marginPx` and a `delayMs`. Spread the legacy
-// margin across the four directional keys and drop `delayMs`.
-function migrate(stored: Record<string, any>): Partial<Settings> {
-	const legacyMargin = typeof stored.marginPx === 'number' ? stored.marginPx : undefined;
-	const out: Record<string, any> = { ...stored };
-	for (const key of ['marginTopPx', 'marginRightPx', 'marginBottomPx', 'marginLeftPx']) {
-		if (out[key] === undefined && legacyMargin !== undefined) out[key] = legacyMargin;
-	}
-	delete out.marginPx;
-	delete out.delayMs;
-	return out as Partial<Settings>;
-}
-
-export async function loadSettings(): Promise<Settings> {
-	try {
-		const raw = await loadSettingsRaw();
-		const parsed = JSON.parse(raw) as Record<string, any>;
-		return { ...DEFAULTS, ...migrate(parsed) };
-	} catch (_e) {
-		return { ...DEFAULTS };
-	}
-}
-
-async function saveSettings(s: Settings): Promise<void> {
-	try {
-		await saveSettingsRaw({ payload: JSON.stringify(s) });
-		listeners.forEach((cb) => { try { cb(s); } catch (_e) {} });
-	} catch (_e) {}
-}
 
 type MarginKey =
 	| 'marginTopPx' | 'marginRightPx' | 'marginBottomPx' | 'marginLeftPx'
 	| 'overlayMarginTopPx' | 'overlayMarginRightPx' | 'overlayMarginBottomPx' | 'overlayMarginLeftPx';
 
+const soundBtn = { padding: '6px 14px', borderRadius: '2px', background: 'rgba(255,255,255,0.1)', cursor: 'pointer', fontSize: '13px' };
+
+const TestField = () => {
+	const [failed, setFailed] = useState(false);
+	return (
+		<Field label={t('test.label')} description={failed ? t('test.fail') : t('test.desc')}>
+			<DialogButton style={{ minWidth: '200px' }} onClick={() => setFailed(!sendTestNotification())}>
+				{t('test.button')}
+			</DialogButton>
+		</Field>
+	);
+};
+
+const LanguageField = () => {
+	const [setting, setSetting] = useState<LangSetting>(getLangSetting);
+	const [steamLang, setSteamLang] = useState<Lang>('en');
+	useEffect(() => { void steamLanguage().then(setSteamLang); }, []);
+	return (
+		<DropdownItem
+			label={t('lang.label')}
+			rgOptions={[
+				{ data: 'auto', label: t('lang.auto', { lang: LANGUAGE_NAMES[steamLang as Lang] }) },
+				{ data: 'en', label: LANGUAGE_NAMES.en },
+				{ data: 'pt-BR', label: LANGUAGE_NAMES['pt-BR'] },
+			]}
+			selectedOption={setting}
+			onChange={(o: SingleDropdownOption) => {
+				setSetting(o.data as LangSetting);
+				void setLangSetting(o.data as LangSetting);
+			}}
+		/>
+	);
+};
+
 export const SettingsPanel = () => {
+	useLanguage();
 	const [settings, setSettings] = useState<Settings | null>(null);
 	const [section, setSection] = useState<string>(SECTION_GENERAL);
 	const [monitors, setMonitors] = useState<any[]>([]);
+	const [backendOk, setBackendOk] = useState<boolean>(isBackendOk());
 
 	useEffect(() => {
 		loadSettings().then(setSettings);
 		fetchMonitors().then(setMonitors);
+		const offBackend = subscribeBackend(setBackendOk);
+		// Settings reloaded once the backend answers again.
+		const offSettings = subscribeSettings(setSettings);
+		return () => { offBackend(); offSettings(); };
 	}, []);
 
 	const monitorOptions = [
-		{ data: -1, label: 'Automatic (current screen)' },
+		{ data: -1, label: t('monitor.auto') },
 		...monitors.map((m: any, i: number) => ({
 			data: i,
-			label: `Monitor ${i + 1}${m.primary ? ' (primary)' : ''} - ${m.right - m.left}x${m.bottom - m.top}`,
+			label: t('monitor.item', { n: i + 1, primary: m.primary ? t('monitor.primary') : '', w: m.right - m.left, h: m.bottom - m.top }),
 		})),
 	];
 
 	if (!settings) {
-		return <DialogControlsSection>Loading settings…</DialogControlsSection>;
+		return <DialogControlsSection>{t('loading')}</DialogControlsSection>;
 	}
 
 	const update = <K extends SettingsKey>(key: K, value: Settings[K]) => {
 		const next: Settings = { ...settings, [key]: value };
 		setSettings(next);
-		saveSettings(next);
+		void saveSettings(next);
 	};
 
-	const marginSlider = (key: MarginKey, label: string, disabled: boolean) => (
+	const marginSlider = (key: MarginKey, label: Key, disabled: boolean) => (
 		<SliderField
-			label={label}
+			label={t(label)}
 			value={settings[key]}
 			min={0}
 			max={100}
@@ -300,211 +205,224 @@ export const SettingsPanel = () => {
 		try {
 			const sc: any = (window as any).SteamClient;
 			const path = await sc?.System?.OpenFileDialog?.({
-				strTitle: 'Choose notification sound',
+				strTitle: t('sound.pickTitle'),
 				rgFilters: [{ strFileTypeName: 'Audio', rFilePatterns: ['*.mp3', '*.wav', '*.ogg', '*.m4a', '*.flac', '*.opus'] }],
 			});
 			if (!path || typeof path !== 'string') return;
 			const res = JSON.parse(await importSoundRaw({ payload: JSON.stringify({ category, path }) }));
 			if (res.success) {
 				update(soundSettingKey(category) as any, res.file as any);
+				invalidateSound(category);
 			}
-		} catch (_e) {}
+		} catch (_e) { /* backend down or dialog cancelled */ }
 	};
 
 	// Removing the custom file makes Steam's original sound play again.
 	const onRestoreDefault = async (category: string) => {
-		try { await clearSoundRaw({ payload: JSON.stringify({ category }) }); } catch (_e) {}
+		try { await clearSoundRaw({ payload: JSON.stringify({ category }) }); } catch (_e) { /* ignore */ }
 		update(soundSettingKey(category) as any, '' as any);
+		invalidateSound(category);
 	};
 
 	const onPreviewSound = async (category: string) => {
 		try {
 			const uri = await getSoundDataUri(category);
-			if (uri) {
-				const a = new Audio(uri);
-				a.volume = Math.max(0, Math.min(1, (settings[soundVolumeKey(category)] as number) / 100));
-				a.currentTime = 0;
-				a.play().catch(() => {});
-			}
-		} catch (_e) {}
+			if (!uri) return;
+			const a = new Audio(uri);
+			const own = (settings[soundVolumeKey(category)] as number) / 100;
+			a.volume = Math.max(0, Math.min(1, own * (settings.masterVolume / 100)));
+			a.play().catch(() => {});
+		} catch (_e) { /* ignore */ }
 	};
 
-	const soundBtn = { padding: '6px 14px', borderRadius: '2px', background: 'rgba(255,255,255,0.1)', cursor: 'pointer', fontSize: '13px' };
+	const percentSlider = (key: SettingsKey, label: string, disabled: boolean, description?: string) => (
+		<SliderField
+			label={label}
+			description={description}
+			value={settings[key] as number}
+			min={0}
+			max={100}
+			step={1}
+			showValue={true}
+			valueSuffix=" %"
+			resetValue={100}
+			disabled={disabled}
+			onChange={(v: number) => update(key as any, v as any)}
+		/>
+	);
 
-	const volumeSlider = (category: string, label: string, disabled: boolean) => {
-		const key = soundVolumeKey(category);
-		return (
-			<SliderField
-				label={label}
-				value={settings[key] as number}
-				min={0}
-				max={100}
-				step={1}
-				showValue={true}
-				valueSuffix=" %"
-				resetValue={100}
-				disabled={disabled}
-				onChange={(v: number) => update(key as any, v as any)}
-			/>
-		);
-	};
-
-	const soundRow = (category: string, label: string) => {
+	const soundRow = (category: string, label: Key) => {
 		const fileName = settings[soundSettingKey(category)] as string;
 		const off = !settings.customSoundsEnabled;
+		const btn = (text: Key, onClick: () => void) => (
+			<span style={{ ...soundBtn, pointerEvents: off ? 'none' : 'auto' }} onClick={() => { if (!off) onClick(); }}>{t(text)}</span>
+		);
 		return (
 			<>
 				<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '8px 0', opacity: off ? 0.4 : 1 }}>
 					<div style={{ display: 'flex', flexDirection: 'column' }}>
-						<span>{label}</span>
-						<span style={{ opacity: 0.6, fontSize: '12px' }}>{fileName || 'Default Steam sound'}</span>
+						<span>{t(label)}</span>
+						<span style={{ opacity: 0.6, fontSize: '12px' }}>{fileName || t('sound.default')}</span>
 					</div>
 					<div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-						{fileName ? <span style={{ ...soundBtn, pointerEvents: off ? 'none' : 'auto' }} onClick={() => { if (!off) onPreviewSound(category); }}>Play</span> : null}
-						<span style={{ ...soundBtn, pointerEvents: off ? 'none' : 'auto' }} onClick={() => { if (!off) onPickSound(category); }}>Choose</span>
-						{fileName ? <span style={{ ...soundBtn, pointerEvents: off ? 'none' : 'auto' }} onClick={() => { if (!off) onRestoreDefault(category); }}>Restore default</span> : null}
+						{fileName ? btn('sound.play', () => onPreviewSound(category)) : null}
+						{btn('sound.choose', () => onPickSound(category))}
+						{fileName ? btn('sound.restore', () => onRestoreDefault(category)) : null}
 					</div>
 				</div>
-				{fileName ? volumeSlider(category, 'Volume', off) : null}
+				{fileName ? percentSlider(soundVolumeKey(category), t('sound.volume'), off) : null}
 			</>
 		);
 	};
 
+	const soundRows = (overlay: boolean) => (
+		<>
+			{soundRow(soundCatForProfile(SOUND_CAT_MESSAGE, overlay), 'cat.message')}
+			{soundRow(soundCatForProfile(SOUND_CAT_GENERAL, overlay), 'cat.general')}
+			{soundRow(soundCatForProfile(SOUND_CAT_ACHIEVEMENT, overlay), 'cat.achievement')}
+			{soundRow(soundCatForProfile(SOUND_CAT_SCREENSHOT, overlay), 'cat.screenshot')}
+			{soundRow(soundCatForProfile(SOUND_CAT_FRIEND_ONLINE, overlay), 'cat.friendOnline')}
+			{soundRow(soundCatForProfile(SOUND_CAT_FRIEND_INGAME, overlay), 'cat.friendInGame')}
+		</>
+	);
+
 	const soundsSection = (
 		<DialogControlsSection>
 			<ToggleField
-				label="Custom notification sounds"
-				description={`Play your own sound per notification type. Supported formats: ${SUPPORTED_SOUND_FORMATS}.`}
+				label={t('sounds.toggle')}
+				description={t('sounds.toggleDesc', { formats: SUPPORTED_SOUND_FORMATS })}
 				checked={settings.customSoundsEnabled}
 				onChange={(checked: boolean) => update('customSoundsEnabled', checked)}
 			/>
-			<div style={{ fontWeight: 'bold', paddingTop: '12px', paddingBottom: '2px' }}>Desktop</div>
-			{soundRow(SOUND_CAT_MESSAGE, 'Messages')}
-			{soundRow(SOUND_CAT_GENERAL, 'General notifications')}
-			{soundRow(SOUND_CAT_ACHIEVEMENT, 'Achievements')}
-			{soundRow(SOUND_CAT_SCREENSHOT, 'Screenshot')}
-			{soundRow(SOUND_CAT_FRIEND_ONLINE, 'Friend came online')}
-			{soundRow(SOUND_CAT_FRIEND_INGAME, 'Friend started a game')}
+			{percentSlider('masterVolume', t('sounds.master'), !settings.customSoundsEnabled, t('sounds.masterDesc'))}
+			<div style={{ fontWeight: 'bold', paddingTop: '12px', paddingBottom: '2px' }}>{t('sounds.desktop')}</div>
+			{soundRows(false)}
 
-			<div style={{ fontWeight: 'bold', paddingTop: '14px', paddingBottom: '2px' }}>In-game</div>
-			<div style={{ opacity: 0.6, fontSize: '12px', paddingBottom: '2px' }}>
-				Used while a game is running, when "Use different settings while playing" is on (In-game tab).
-			</div>
-			{soundRow(soundCatForProfile(SOUND_CAT_MESSAGE, true), 'Messages')}
-			{soundRow(soundCatForProfile(SOUND_CAT_GENERAL, true), 'General notifications')}
-			{soundRow(soundCatForProfile(SOUND_CAT_ACHIEVEMENT, true), 'Achievements')}
-			{soundRow(soundCatForProfile(SOUND_CAT_SCREENSHOT, true), 'Screenshot')}
-			{soundRow(soundCatForProfile(SOUND_CAT_FRIEND_ONLINE, true), 'Friend came online')}
-			{soundRow(soundCatForProfile(SOUND_CAT_FRIEND_INGAME, true), 'Friend started a game')}
+			<div style={{ fontWeight: 'bold', paddingTop: '14px', paddingBottom: '2px' }}>{t('sounds.ingame')}</div>
+			<div style={{ opacity: 0.6, fontSize: '12px', paddingBottom: '2px' }}>{t('sounds.ingameNote')}</div>
+			{soundRows(true)}
 
-			<div style={{ opacity: 0.6, fontSize: '12px', paddingTop: '8px' }}>
-				Note: the friend sounds ride on Steam's own friend events, which have a long-standing, well-known Steam bug - the sound can play with no notification, be delayed, or fire in bursts. That timing is Steam's, not the plugin's.
-			</div>
+			<div style={{ opacity: 0.6, fontSize: '12px', paddingTop: '8px' }}>{t('sounds.friendNote')}</div>
 		</DialogControlsSection>
 	);
 
 	const generalSection = (
 		<DialogControlsSection>
 			<ToggleField
-				label="Enabled"
-				description="Move new notification toasts to the chosen corner."
+				label={t('general.enabled')}
+				description={t('general.enabledDesc')}
 				checked={settings.enabled}
 				onChange={(checked: boolean) => update('enabled', checked)}
 			/>
 			<DropdownItem
-				label="Position"
-				description="Corner where toasts appear."
-				rgOptions={POSITION_OPTIONS}
+				label={t('general.position')}
+				description={t('general.positionDesc')}
+				rgOptions={opts(POSITION_OPTIONS)}
 				selectedOption={settings.position}
 				disabled={!settings.enabled}
 				onChange={(opt: SingleDropdownOption) => update('position', opt.data as number)}
 			/>
 			<DropdownItem
-				label="Monitor"
-				description="Which screen toasts appear on. Automatic uses wherever Steam places them. To put toasts on a monitor whose Windows scale (%) differs from your primary, override steam.exe's DPI: right-click steam.exe > Properties > Compatibility > Change high DPI settings > tick 'Override high DPI scaling behavior' > pick 'System' (not 'System (Enhanced)', which can crop games) > restart Steam. Trade-off: Steam's own UI looks a bit smaller on a high-DPI primary."
+				label={t('general.monitor')}
+				description={t('general.monitorDesc')}
 				rgOptions={monitorOptions}
 				selectedOption={settings.monitorIndex}
 				disabled={!settings.enabled}
 				onChange={(opt: SingleDropdownOption) => update('monitorIndex', opt.data as number)}
 			/>
 			<DropdownItem
-				label="Animation"
-				description="Entry/exit effect for toasts. Slide and Bounce move off-screen; Fade and Scale stay in place."
-				rgOptions={EFFECT_OPTIONS}
+				label={t('general.animation')}
+				description={t('general.animationDesc')}
+				rgOptions={opts(EFFECT_OPTIONS)}
 				selectedOption={settings.effect}
 				disabled={!settings.enabled}
 				onChange={(opt: SingleDropdownOption) => update('effect', opt.data as string)}
 			/>
 			<DropdownItem
-				label="Slide direction"
-				description="Direction toasts slide from/to. Auto follows the chosen corner. Only applies to Slide and Bounce."
-				rgOptions={SLIDE_DIRECTION_OPTIONS}
+				label={t('general.direction')}
+				description={t('general.directionDesc')}
+				rgOptions={opts(SLIDE_DIRECTION_OPTIONS)}
 				selectedOption={settings.slideDirection}
 				disabled={!settings.enabled || !effectTravels(settings.effect)}
 				onChange={(opt: SingleDropdownOption) => update('slideDirection', opt.data as string)}
 			/>
-			{marginSlider('marginTopPx', 'Top margin', !settings.enabled)}
-			{marginSlider('marginRightPx', 'Right margin', !settings.enabled)}
-			{marginSlider('marginBottomPx', 'Bottom margin', !settings.enabled)}
-			{marginSlider('marginLeftPx', 'Left margin', !settings.enabled)}
+			<SliderField
+				label={t('general.duration')}
+				description={t('general.durationDesc')}
+				value={settings.animDurationMs}
+				min={ANIM_DURATION_MIN}
+				max={ANIM_DURATION_MAX}
+				step={20}
+				showValue={true}
+				valueSuffix=" ms"
+				resetValue={DEFAULTS.animDurationMs}
+				disabled={!settings.enabled}
+				onChange={(v: number) => update('animDurationMs', v)}
+			/>
+			{marginSlider('marginTopPx', 'margin.top', !settings.enabled)}
+			{marginSlider('marginRightPx', 'margin.right', !settings.enabled)}
+			{marginSlider('marginBottomPx', 'margin.bottom', !settings.enabled)}
+			{marginSlider('marginLeftPx', 'margin.left', !settings.enabled)}
+			<TestField />
 		</DialogControlsSection>
 	);
 
 	const overlaySection = (
 		<DialogControlsSection>
 			<ToggleField
-				label="Use different settings while playing"
-				description="When on, notifications use a separate corner and margins while a game is running."
+				label={t('overlay.toggle')}
+				description={t('overlay.toggleDesc')}
 				checked={settings.overlayEnabled}
 				onChange={(checked: boolean) => update('overlayEnabled', checked)}
 			/>
 			<DropdownItem
-				label="Position"
-				description="Corner used while a game is running."
-				rgOptions={POSITION_OPTIONS}
+				label={t('general.position')}
+				description={t('overlay.positionDesc')}
+				rgOptions={opts(POSITION_OPTIONS)}
 				selectedOption={settings.overlayPosition}
 				disabled={!settings.overlayEnabled}
 				onChange={(opt: SingleDropdownOption) => update('overlayPosition', opt.data as number)}
 			/>
 			<DropdownItem
-				label="Monitor"
-				description="Which screen toasts appear on while a game is running. For a monitor with a different Windows scale, the same steam.exe DPI override described in the General tab's Monitor note is needed."
+				label={t('general.monitor')}
+				description={t('overlay.monitorDesc')}
 				rgOptions={monitorOptions}
 				selectedOption={settings.overlayMonitorIndex}
 				disabled={!settings.overlayEnabled}
 				onChange={(opt: SingleDropdownOption) => update('overlayMonitorIndex', opt.data as number)}
 			/>
 			<DropdownItem
-				label="Animation"
-				description="Entry/exit effect used while a game is running."
-				rgOptions={EFFECT_OPTIONS}
+				label={t('general.animation')}
+				description={t('overlay.animationDesc')}
+				rgOptions={opts(EFFECT_OPTIONS)}
 				selectedOption={settings.overlayEffect}
 				disabled={!settings.overlayEnabled}
 				onChange={(opt: SingleDropdownOption) => update('overlayEffect', opt.data as string)}
 			/>
 			<DropdownItem
-				label="Slide direction"
-				description="Direction toasts slide while a game is running. Auto follows the chosen corner. Only applies to Slide and Bounce."
-				rgOptions={SLIDE_DIRECTION_OPTIONS}
+				label={t('general.direction')}
+				description={t('overlay.directionDesc')}
+				rgOptions={opts(SLIDE_DIRECTION_OPTIONS)}
 				selectedOption={settings.overlaySlideDirection}
 				disabled={!settings.overlayEnabled || !effectTravels(settings.overlayEffect)}
 				onChange={(opt: SingleDropdownOption) => update('overlaySlideDirection', opt.data as string)}
 			/>
-			{marginSlider('overlayMarginTopPx', 'Top margin', !settings.overlayEnabled)}
-			{marginSlider('overlayMarginRightPx', 'Right margin', !settings.overlayEnabled)}
-			{marginSlider('overlayMarginBottomPx', 'Bottom margin', !settings.overlayEnabled)}
-			{marginSlider('overlayMarginLeftPx', 'Left margin', !settings.overlayEnabled)}
+			{marginSlider('overlayMarginTopPx', 'margin.top', !settings.overlayEnabled)}
+			{marginSlider('overlayMarginRightPx', 'margin.right', !settings.overlayEnabled)}
+			{marginSlider('overlayMarginBottomPx', 'margin.bottom', !settings.overlayEnabled)}
+			{marginSlider('overlayMarginLeftPx', 'margin.left', !settings.overlayEnabled)}
 		</DialogControlsSection>
 	);
 
 	const advancedSection = (
 		<DialogControlsSection>
 			<ToggleField
-				label="Debug logging"
-				description="Write diagnostic events to the plugin's log file. Useful when reporting issues."
+				label={t('adv.debug')}
+				description={t('adv.debugDesc')}
 				checked={settings.debugMode}
 				onChange={(checked: boolean) => update('debugMode', checked)}
 			/>
+			<LanguageField />
 			<UpdateCheckField />
 		</DialogControlsSection>
 	);
@@ -517,9 +435,14 @@ export const SettingsPanel = () => {
 
 	return (
 		<>
+			{backendOk ? null : (
+				<div style={{ padding: '10px 12px', marginBottom: '10px', borderRadius: '3px', background: 'rgba(255, 170, 0, 0.15)', border: '1px solid rgba(255, 170, 0, 0.5)', fontSize: '13px' }}>
+					{t('backend.down')}
+				</div>
+			)}
 			<div style={{ padding: '0 0 8px 0' }}>
 				<Dropdown
-					rgOptions={SECTION_OPTIONS}
+					rgOptions={opts(SECTION_OPTIONS)}
 					selectedOption={section}
 					onChange={(opt: SingleDropdownOption) => setSection(opt.data as string)}
 				/>

@@ -6,6 +6,7 @@
 
 import { DialogButton, Field } from '@steambrew/client';
 import { version as PLUGIN_VERSION } from '../package.json';
+import { t } from './i18n';
 
 const { useState } = window.SP_REACT;
 
@@ -66,18 +67,18 @@ export const UpdateCheckField = () => {
 		}
 	};
 
-	let description = `Installed: v${PLUGIN_VERSION}`;
-	let label = 'Check for updates';
-	if (state.kind === 'checking') label = 'Checking...';
-	if (state.kind === 'current') description = `Up to date (v${state.latest})`;
-	if (state.kind === 'error') description = `Could not check: ${state.message}`;
+	let description = t('update.installed', { v: PLUGIN_VERSION });
+	let label = t('update.check');
+	if (state.kind === 'checking') label = t('update.checking');
+	if (state.kind === 'current') description = t('update.current', { v: state.latest });
+	if (state.kind === 'error') description = t('update.error', { e: state.message });
 	if (state.kind === 'available') {
-		description = `Update available: v${state.latest}`;
-		label = `Open release v${state.latest}`;
+		description = t('update.available', { v: state.latest });
+		label = t('update.open', { v: state.latest });
 	}
 
 	return (
-		<Field label="Updates" description={description}>
+		<Field label={t('update.label')} description={description}>
 			<DialogButton
 				style={{ minWidth: '200px' }}
 				disabled={state.kind === 'checking'}
