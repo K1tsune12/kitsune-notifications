@@ -441,31 +441,37 @@ function nodeAt(path: number[], root: Node): Node | null {
 	return n;
 }
 
-/** Open a copy of toast window `src` on monitor `k`: same window kind and flags as
- *  Steam's (taken from the toast's own URL), the content kept in sync, clicks passed
- *  to the real toast. Silent: the sound plays once, from the real toast. */
-function createMirror(src: any, k: number, slot: number, size: () => Size, glass: boolean): Mirror | null {
+/** Open a copy of toast window `src` on monitor `k`: made by Steam's own popup creator
+ *  with the toast's creation params (same window kind and flags), the content kept in
+ *  sync, clicks passed to the real toast. Silent: the sound plays once, from the real toast. */
+function createMirror(src: any, params: any, k: number, slot: number, size: () => Size, glass: boolean): Mirror | null {
 	const mon = monitorsLogical[k];
 	const phys = monitorsPhys[k];
 	const sdoc = src?.document;
 	if (!mon || !phys || !sdoc?.body) return null;
-	let url = '';
-	try { url = String(src.location?.href || ''); } catch (_e) { url = ''; }
-	if (url.indexOf('about:blank?') !== 0) { dlog('toast window has no popup URL; no mirror'); return null; }
+	const create = (window as any).g_PopupManager?.constructor?.CreatePopup;
+	if (typeof create !== 'function' || !params || typeof params !== 'object') { dlog('no popup creator or toast params; no mirror'); return null; }
 	const scale = phys.scale;
 	const name = `${MIRROR_PREFIX}${Date.now().toString(36)}_${k}`;
 	const settings = state.current;
 	const sz0 = size();
 	let mw: any = null;
 	try {
-		mw = window.open(url, name, `width=${sz0.w},height=${sz0.h},left=${mon.left},top=${mon.top},resizeable,status=0,toolbar=0,menubar=0,location=0`);
+		const made = create(name, {
+			...params,
+			title: glass ? `${name} ${MICA_MARKER}` : name,
+			dimensions: { width: sz0.w, height: sz0.h, left: mon.left, top: mon.top },
+			replace_existing_popup: false,
+		});
+		mw = made?.popup ?? null;
 	} catch (e) { dlog(`mirror open failed: ${errText(e)}`); }
-	if (!mw) return null;
+	if (!mw?.document) return null;
 	const mdoc = mw.document;
-	mdoc.write('<!DOCTYPE html><html><head><title></title></head><body></body></html>');
-	mdoc.close();
 	mdoc.title = glass ? `${name} ${MICA_MARKER}` : name;
 	mdoc.documentElement.className = String(sdoc.documentElement.className || '').replace(/\bkitsune-(in|exiting)\b/g, '').trim();
+	// The creator copied the client's shared CSS; take the toast's own set instead
+	// (it also holds our animation and background rules).
+	for (const el of Array.from(mdoc.head?.querySelectorAll('style, link[rel~="stylesheet"]') ?? []) as Element[]) el.remove();
 	for (const el of Array.from(sdoc.head?.children ?? []) as Element[]) {
 		const tag = el.tagName;
 		if (tag === 'STYLE' || (tag === 'LINK' && /stylesheet/i.test(el.getAttribute('rel') || ''))) {
@@ -612,6 +618,7 @@ interface ActiveToast { cleanup: () => void; }
 const active = new Map<string, ActiveToast>();
 
 function handlePopupCreated(popup: any): void {
+	const params: any = popup?.params ?? popup?.m_rgParams ?? null;
 	const win: any = popup?.window;
 	const name: string = win?.name || '';
 	const m = TOAST_NAME_RE.exec(name);
@@ -681,7 +688,7 @@ function handlePopupCreated(popup: any): void {
 		const real = realMonitorIndex(state.current);
 		for (let k = 0; k < monitorsPhys.length; k++) {
 			if (k === real) continue;
-			const mm = createMirror(win, k, slot, () => toastSize(win, known), glass);
+			const mm = createMirror(win, params, k, slot, () => toastSize(win, known), glass);
 			if (mm) { mirrors.push(mm); mm.show(); }
 		}
 		dlog(`toast ${name}: ${mirrors.length} mirror(s)`);
