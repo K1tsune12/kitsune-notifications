@@ -103,6 +103,16 @@ export function invalidateSound(cat: string): void {
 	setTimeout(() => { if (hasCustomSound(cat)) void preload(cat); }, 0);
 }
 
+/** True when the category's custom sound is set AND loaded. Steam's own sound is only
+ *  replaced then: with the backend down (file unreadable) Steam's sound keeps playing
+ *  instead of the toast going silent. Kicks off a load for next time. */
+function ready(cat: string): boolean {
+	if (!hasCustomSound(cat)) return false;
+	if (audioCache[cat]) return true;
+	void preload(cat);
+	return false;
+}
+
 /** Debounced so the overlapping hooks can never play one event twice. */
 function playNow(cat: string): void {
 	const now = Date.now();
@@ -155,7 +165,7 @@ function customFor(base: string | null): string | null {
 		return null;
 	}
 	const rc = soundCatForProfile(base, useOverlayProfile());
-	return hasCustomSound(rc) ? rc : null;
+	return ready(rc) ? rc : null;
 }
 
 // While true, Steam's own toast sound is being silenced (see silenced()).
@@ -280,7 +290,7 @@ function audioUrlHandler(url: unknown): boolean {
 	if (typeof url !== 'string') return false;
 	if (MESSAGE_SOUND_RE.test(url)) {
 		const rc = soundCatForProfile(SOUND_CAT_MESSAGE, useOverlayProfile());
-		if (!hasCustomSound(rc)) return false;
+		if (!ready(rc)) return false;
 		// Always suppress Steam's default; the message sound can fire just before the
 		// toast. Play ours only if a toast shows around now (none at login: stay silent).
 		const t0 = Date.now();
@@ -294,7 +304,7 @@ function audioUrlHandler(url: unknown): boolean {
 		: FRIEND_ONLINE_RE.test(url) ? SOUND_CAT_FRIEND_ONLINE : null;
 	if (!fbase) return false;
 	const rc = soundCatForProfile(fbase, useOverlayProfile());
-	if (!hasCustomSound(rc)) return false;
+	if (!ready(rc)) return false;
 	if (Date.now() >= state.friendSuppressUntil) playNow(rc);
 	return true;
 }

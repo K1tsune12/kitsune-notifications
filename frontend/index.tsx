@@ -132,10 +132,20 @@ function hasNeighbor(rect: MonitorRect, dir: string): boolean {
 	return false;
 }
 
-function computeTargetXY(win: any, settings: Settings, slot: number): { x: number; y: number } {
+interface Size { w: number; h: number; }
+
+/** The toast's size: what Steam last asked for with ResizeTo (it moves first and
+ *  resizes right after, so a new window still measures 1x1 on its first move), else
+ *  the window's own size. */
+function toastSize(win: any, known: Size): Size {
+	const ow = win.outerWidth >= 50 ? win.outerWidth : 0;
+	const oh = win.outerHeight >= 20 ? win.outerHeight : 0;
+	return { w: known.w || ow || TOAST_W_FALLBACK, h: known.h || oh || TOAST_H_FALLBACK };
+}
+
+function computeTargetXY(win: any, settings: Settings, slot: number, size: Size): { x: number; y: number } {
 	const r = activeMonitorRect(win, settings);
-	const w = win.outerWidth || TOAST_W_FALLBACK;
-	const h = win.outerHeight || TOAST_H_FALLBACK;
+	const { w, h } = size;
 	const cascadeStep = h + CASCADE_GAP;
 	const { mt, mr, mb, ml } = activeMargins(settings);
 
@@ -283,7 +293,8 @@ function installPopHook(attempt = 0): void {
 function trophyOwnsPopup(win: any, name: string): boolean {
 	try {
 		const api = (window as any).__kitsuneTrophyToasts;
-		if (api && typeof api.ownsPopup === 'function') return !!api.ownsPopup(name);
+		if (api && typeof api.ownsPopup === 'function' && api.ownsPopup(name)) return true;
+		// Older Trophy Toasts builds (no ownsPopup), or before its card is up.
 		return !!win?.document?.getElementById?.('ktt-style');
 	} catch (_e) {
 		return false;
@@ -327,7 +338,8 @@ function handlePopupCreated(popup: any): void {
 	let exitY = 0;
 
 	const later = (fn: () => void, ms: number) => { timers.push(window.setTimeout(fn, Math.max(0, ms))); };
-	const baseTarget = () => computeTargetXY(win, state.current, slot);
+	const known: Size = { w: 0, h: 0 };
+	const baseTarget = () => computeTargetXY(win, state.current, slot, toastSize(win, known));
 	const targetFor = () => (exitAnimating ? { x: exitX, y: exitY } : baseTarget());
 
 	// Snapshot before hooking: drives our own moves without recursing through the hook.
@@ -365,6 +377,18 @@ function handlePopupCreated(popup: any): void {
 	if (rMove) restores.push(rMove);
 	else dlog(`MoveTo hook failed on ${name}`);
 
+	// Learn the size Steam gives the toast; a size change re-places it at once.
+	const rSize = patchMethod(sc, 'ResizeTo', (orig, live) => function (this: any, w: number, h: number, ...rest: unknown[]) {
+		const ret = orig.call(this, w, h, ...rest);
+		if (live() && !handedOff && typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0 && (w !== known.w || h !== known.h)) {
+			known.w = w;
+			known.h = h;
+			if (!exitAnimating && !steppedAside()) { const t = baseTarget(); moveRaw(t.x, t.y); }
+		}
+		return ret;
+	}, false);
+	if (rSize) restores.push(rSize);
+
 	const rLoc = patchMethod(sc, 'MoveToLocation', (orig, live) => function (this: any, ...args: unknown[]) {
 		if (!live() || steppedAside()) return orig.apply(this, args);
 		const t = targetFor();
@@ -392,8 +416,7 @@ function handlePopupCreated(popup: any): void {
 		const settings = state.current;
 		const effect = activeEffect(settings);
 		const r = activeMonitorRect(win, settings);
-		const w = win.outerWidth || TOAST_W_FALLBACK;
-		const h = win.outerHeight || TOAST_H_FALLBACK;
+		const { w, h } = toastSize(win, known);
 		const start = baseTarget();
 		try {
 			const el = win.document?.documentElement;
