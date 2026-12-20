@@ -96,14 +96,25 @@ function activeMargins(s: Settings): { mt: number; mr: number; mb: number; ml: n
 let monitorsLogical: MonitorRect[] = [];
 // Full monitor rects in physical pixels plus each monitor's scale (1.0 = 100 %).
 let monitorsPhys: (MonitorRect & { scale: number })[] = [];
-function refreshMonitors(): void {
+// The backend may still be starting when the plugin loads (GetMonitors then fails and
+// comes back empty), so retry until it answers; a chosen monitor is ignored meanwhile.
+let monitorRetry: ReturnType<typeof setTimeout> | null = null;
+function refreshMonitors(triesLeft = 30): void {
+	if (monitorRetry) { clearTimeout(monitorRetry); monitorRetry = null; }
 	fetchMonitors().then((mons) => {
+		if (!alive()) return;
+		if (mons.length === 0) {
+			if (triesLeft > 0) monitorRetry = setTimeout(() => refreshMonitors(triesLeft - 1), 2000);
+			return;
+		}
 		monitorsLogical = mons.map(monitorLogicalRect);
 		monitorsPhys = mons.map((m: any) => ({
 			left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top, scale: (m.dpi || 96) / 96,
 		}));
+		dlog(`monitors: ${monitorsPhys.map((m) => `${m.width}x${m.height}@${m.left},${m.top} x${m.scale}`).join(', ')}`);
 	}).catch(() => {});
 }
+onTeardown(() => { if (monitorRetry) clearTimeout(monitorRetry); });
 
 /** Scale of the monitor chosen for desktop toasts, or null (automatic / in-game).
  *  Steam passes its primary monitor's scale with every move and resize, which makes a
@@ -713,7 +724,7 @@ try { Object.keys(localStorage).filter((k) => k.indexOf('kitsune_sound_') === 0)
 state.friendSuppressUntil = Date.now() + FRIEND_REFRESH_SUPPRESS_MS;
 
 const applySettings = (s: Settings) => { state.current = s; reloadSounds(); };
-setReloadHandler(applySettings);
+setReloadHandler((s) => { applySettings(s); refreshMonitors(); });
 onTeardown(subscribeSettings(applySettings));
 
 void initLanguage();
@@ -735,7 +746,7 @@ setTimeout(() => { if (alive()) probeMica(); }, 3000);
 	version: PLUGIN_VERSION,
 	teardown: teardownAll,
 	test: sendTestNotification,
-	state: () => ({ settings: state.current, gamesRunning: state.gamesRunning, active: [...active.keys()], slots: [...slots], defaultDpi }),
+	state: () => ({ settings: state.current, gamesRunning: state.gamesRunning, active: [...active.keys()], slots: [...slots], defaultDpi, monitors: monitorsPhys.length }),
 };
 onTeardown(() => { try { delete (window as any).__kitsuneNotifications; } catch (_e) { /* ignore */ } });
 
