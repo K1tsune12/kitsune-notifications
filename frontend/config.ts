@@ -60,6 +60,8 @@ export const DEFAULTS = {
 	bgL: 8,
 	bgOpacity: 70,
 	bgBlur: true,
+	// Desktop toasts also shown on every other monitor (a mirror window per monitor).
+	allMonitors: false,
 	customSoundsEnabled: false,
 	masterVolume: 100,
 	soundFileMessage: '',

@@ -16,12 +16,12 @@ import {
 } from './config';
 import { alive, onTeardown, patchMethod, teardownAll } from './hooks';
 import { initLanguage } from './i18n';
-import { markForGlass, micaStatus, patchMarkedWindows, probeMica } from './mica';
+import { MICA_MARKER, markForGlass, micaStatus, patchMarkedWindows, probeMica } from './mica';
 import { sendTestNotification } from './testToast';
 import { SettingsPanel } from './Settings';
 import { installSoundHooks, reloadSounds } from './sound';
 import { dlog, errText, isInGame, state, useOverlayProfile } from './state';
-import { fetchMonitors, loadSettings, monitorLogicalRect, type MonitorRect, setReloadHandler, subscribeSettings } from './store';
+import { loadSettings, monitorLogicalRect, type MonitorRect, refreshMonitorList, setReloadHandler, subscribeMonitors, subscribeSettings } from './store';
 import { version as PLUGIN_VERSION } from '../package.json';
 
 // Toast popups: Steam creates one hidden window per toast, named
@@ -91,27 +91,29 @@ function activeMargins(s: Settings): { mt: number; mr: number; mb: number; ml: n
 
 // --- monitors ----------------------------------------------------------------------------
 
-// Logical monitor rects, enumerated once at startup (a native call; running it while a
-// game changes the display mode can crash the enumeration).
+// Logical monitor rects, enumerated at startup and again from the panel's Refresh button
+// (a native call; it is not run on its own while a game may be changing display mode).
 let monitorsLogical: MonitorRect[] = [];
 // Full monitor rects in physical pixels plus each monitor's scale (1.0 = 100 %).
-let monitorsPhys: (MonitorRect & { scale: number })[] = [];
+let monitorsPhys: (MonitorRect & { scale: number; primary: boolean })[] = [];
+
+function applyMonitors(mons: any[]): void {
+	monitorsLogical = mons.map(monitorLogicalRect);
+	monitorsPhys = mons.map((m: any) => ({
+		left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top, scale: (m.dpi || 96) / 96, primary: !!m.primary,
+	}));
+	dlog(`monitors: ${monitorsPhys.map((m) => `${m.width}x${m.height}@${m.left},${m.top} x${m.scale}`).join(', ')}`);
+}
+onTeardown(subscribeMonitors((mons) => { if (alive()) applyMonitors(mons); }));
 // The backend may still be starting when the plugin loads (GetMonitors then fails and
 // comes back empty), so retry until it answers; a chosen monitor is ignored meanwhile.
 let monitorRetry: ReturnType<typeof setTimeout> | null = null;
 function refreshMonitors(triesLeft = 30): void {
 	if (monitorRetry) { clearTimeout(monitorRetry); monitorRetry = null; }
-	fetchMonitors().then((mons) => {
+	refreshMonitorList().then((mons) => {
 		if (!alive()) return;
-		if (mons.length === 0) {
-			if (triesLeft > 0) monitorRetry = setTimeout(() => refreshMonitors(triesLeft - 1), 2000);
-			return;
-		}
-		monitorsLogical = mons.map(monitorLogicalRect);
-		monitorsPhys = mons.map((m: any) => ({
-			left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top, scale: (m.dpi || 96) / 96,
-		}));
-		dlog(`monitors: ${monitorsPhys.map((m) => `${m.width}x${m.height}@${m.left},${m.top} x${m.scale}`).join(', ')}`);
+		// A non-empty list reaches applyMonitors through the subscription.
+		if (mons.length === 0 && triesLeft > 0) monitorRetry = setTimeout(() => refreshMonitors(triesLeft - 1), 2000);
 	}).catch(() => {});
 }
 onTeardown(() => { if (monitorRetry) clearTimeout(monitorRetry); });
@@ -182,8 +184,8 @@ function toastSize(win: any, known: Size): Size {
 	return { w: known.w || ow || TOAST_W_FALLBACK, h: known.h || oh || TOAST_H_FALLBACK };
 }
 
-function computeTargetXY(win: any, settings: Settings, slot: number, size: Size): { x: number; y: number } {
-	const r = activeMonitorRect(win, settings);
+function computeTargetXY(win: any, settings: Settings, slot: number, size: Size, rect?: MonitorRect): { x: number; y: number } {
+	const r = rect ?? activeMonitorRect(win, settings);
 	const { w, h } = size;
 	const cascadeStep = h + CASCADE_GAP;
 	const { mt, mr, mb, ml } = activeMargins(settings);
@@ -379,6 +381,233 @@ function trophyOwnsPopup(win: any, name: string): boolean {
 
 // --- per-toast lifecycle -----------------------------------------------------------------
 
+/** Off-screen point beyond monitor `r`'s edge in direction d (confined to the screen
+ *  when another monitor sits there, so nothing bleeds onto it). */
+function offPointFor(start: { x: number; y: number }, r: MonitorRect, w: number, h: number, d: string, scale: number): { x: number; y: number } {
+	let x = start.x;
+	let y = start.y;
+	if (d === SLIDE_LEFT) x = r.left - w - OFF_SCREEN_BUFFER;
+	else if (d === SLIDE_RIGHT) x = r.left + r.width + OFF_SCREEN_BUFFER;
+	else if (d === SLIDE_UP) y = r.top - h - OFF_SCREEN_BUFFER;
+	else y = r.top + r.height + OFF_SCREEN_BUFFER;
+	if (hasNeighbor(r, d, scale)) {
+		x = Math.max(r.left, Math.min(x, r.left + r.width - w));
+		y = Math.max(r.top, Math.min(y, r.top + r.height - h));
+	}
+	return { x, y };
+}
+
+const easeOutCubic = (p: number): number => 1 - Math.pow(1 - p, 3);
+// Overshoot like the CSS cubic-bezier(0.34, 1.56, 0.64, 1) used for Bounce.
+const easeBack = (p: number): number => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
+
+// --- "show on all monitors": a mirror window per other monitor ------------------------------
+
+interface Mirror { show: () => void; exit: (ms: number) => void; close: () => void; }
+
+const MIRROR_PREFIX = 'kitsunemirror_';
+const MIRROR_MAX_LIFE_MS = 60000;
+const openMirrors = new Set<Mirror>();
+const closeAllMirrors = () => { for (const m of [...openMirrors]) m.close(); };
+onTeardown(closeAllMirrors);
+// Mirrors are not tracked by Steam's popup manager, so close them ourselves on a reload.
+window.addEventListener('beforeunload', closeAllMirrors);
+onTeardown(() => window.removeEventListener('beforeunload', closeAllMirrors));
+
+/** The monitor a desktop toast is on: the chosen one, else Steam's default (the primary). */
+function realMonitorIndex(settings: Settings): number {
+	const idx = activeMonitorIndex(settings);
+	if (idx >= 0 && monitorsPhys[idx]) return idx;
+	const p = monitorsPhys.findIndex((m) => m.primary);
+	return p >= 0 ? p : 0;
+}
+
+/** Child-index path from `root` down to `node`, or null when it is not under root. */
+function pathOf(node: Node | null, root: Node): number[] | null {
+	const path: number[] = [];
+	let n: Node | null = node;
+	while (n && n !== root) {
+		const parent: Node | null = n.parentNode;
+		if (!parent) return null;
+		path.unshift(Array.prototype.indexOf.call(parent.childNodes, n));
+		n = parent;
+	}
+	return n === root ? path : null;
+}
+
+function nodeAt(path: number[], root: Node): Node | null {
+	let n: Node | null = root;
+	for (const i of path) { n = n?.childNodes[i] ?? null; if (!n) return null; }
+	return n;
+}
+
+/** Open a copy of toast window `src` on monitor `k`: same window kind and flags as
+ *  Steam's (taken from the toast's own URL), the content kept in sync, clicks passed
+ *  to the real toast. Silent: the sound plays once, from the real toast. */
+function createMirror(src: any, k: number, slot: number, size: () => Size, glass: boolean): Mirror | null {
+	const mon = monitorsLogical[k];
+	const phys = monitorsPhys[k];
+	const sdoc = src?.document;
+	if (!mon || !phys || !sdoc?.body) return null;
+	let url = '';
+	try { url = String(src.location?.href || ''); } catch (_e) { url = ''; }
+	if (url.indexOf('about:blank?') !== 0) { dlog('toast window has no popup URL; no mirror'); return null; }
+	const scale = phys.scale;
+	const name = `${MIRROR_PREFIX}${Date.now().toString(36)}_${k}`;
+	const settings = state.current;
+	const sz0 = size();
+	let mw: any = null;
+	try {
+		mw = window.open(url, name, `width=${sz0.w},height=${sz0.h},left=${mon.left},top=${mon.top},resizeable,status=0,toolbar=0,menubar=0,location=0`);
+	} catch (e) { dlog(`mirror open failed: ${errText(e)}`); }
+	if (!mw) return null;
+	const mdoc = mw.document;
+	mdoc.write('<!DOCTYPE html><html><head><title></title></head><body></body></html>');
+	mdoc.close();
+	mdoc.title = glass ? `${name} ${MICA_MARKER}` : name;
+	mdoc.documentElement.className = String(sdoc.documentElement.className || '').replace(/\bkitsune-(in|exiting)\b/g, '').trim();
+	for (const el of Array.from(sdoc.head?.children ?? []) as Element[]) {
+		const tag = el.tagName;
+		if (tag === 'STYLE' || (tag === 'LINK' && /stylesheet/i.test(el.getAttribute('rel') || ''))) {
+			try { mdoc.head.appendChild(mdoc.importNode(el, true)); } catch (_e) { /* skip */ }
+		}
+	}
+
+	let closed = false;
+	let shown = false;
+	let exiting = false;
+	const timers: number[] = [];
+	const later = (fn: () => void, ms: number) => { timers.push(window.setTimeout(fn, Math.max(0, ms))); };
+
+	// Content: a full copy, then attribute changes applied in place (Steam restyles
+	// elements while the toast runs; recopying everything would reload its images).
+	const fullSync = () => {
+		try {
+			mdoc.body.className = sdoc.body.className;
+			mdoc.body.innerHTML = sdoc.body.innerHTML;
+		} catch (_e) { /* a window is gone */ }
+	};
+	fullSync();
+	let resyncQueued = false;
+	const observer = new (src.MutationObserver || MutationObserver)((records: MutationRecord[]) => {
+		if (closed) return;
+		for (const r of records) {
+			if (r.type === 'attributes' && r.attributeName) {
+				const path = r.target === sdoc.body ? [] : pathOf(r.target, sdoc.body);
+				const t = path ? nodeAt(path, mdoc.body) as Element | null : null;
+				if (!t || !(r.target as Element).getAttribute) { resyncQueued = true; continue; }
+				const v = (r.target as Element).getAttribute(r.attributeName);
+				if (v === null) t.removeAttribute?.(r.attributeName);
+				else t.setAttribute?.(r.attributeName, v);
+			} else {
+				resyncQueued = true;
+			}
+		}
+		if (resyncQueued) { resyncQueued = false; fullSync(); }
+	});
+	try { observer.observe(sdoc.body, { subtree: true, childList: true, characterData: true, attributes: true }); } catch (_e) { /* ignore */ }
+
+	// A click on the copy clicks the same element in the real toast.
+	mdoc.addEventListener('click', (e: Event) => {
+		try {
+			const path = pathOf(e.target as Node, mdoc.body);
+			const el = path ? nodeAt(path, sdoc.body) as HTMLElement | null : null;
+			el?.click?.();
+		} catch (_e) { /* ignore */ }
+	});
+
+	const win = () => mw?.SteamClient?.Window;
+	const move = (x: number, y: number) => {
+		try { const sc = win(); if (sc?.MoveTo) sc.MoveTo(x, y, scale); else mw.moveTo(x, y); } catch (_e) { /* gone */ }
+	};
+	const target = () => computeTargetXY(mw, state.current, slot, size(), mon);
+	const dir = () => resolvedDirection(activePosition(settings), activeSlideDirection(settings));
+	const moves = () => glass && effectMovesWindow(activeEffect(settings));
+
+	let animX = 0;
+	let animY = 0;
+	const slide = (a: { x: number; y: number }, b: () => { x: number; y: number }, ms: number, ease: (p: number) => number, done: () => void) => {
+		const startedAt = performance.now();
+		const raf = (fn: () => void) => (typeof mw.requestAnimationFrame === 'function' ? mw.requestAnimationFrame(fn) : setTimeout(fn, FRAME_FALLBACK_MS));
+		const step = () => {
+			if (closed) return;
+			const to = b();
+			const p = Math.min((performance.now() - startedAt) / ms, 1);
+			const e = ease(p);
+			animX = Math.round(a.x + (to.x - a.x) * e);
+			animY = Math.round(a.y + (to.y - a.y) * e);
+			move(animX, animY);
+			if (p < 1) raf(step);
+			else done();
+		};
+		move(a.x, a.y);
+		raf(step);
+	};
+
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		openMirrors.delete(mirror);
+		for (const t of timers.splice(0)) clearTimeout(t);
+		try { observer.disconnect(); } catch (_e) { /* ignore */ }
+		try { const sc = win(); if (sc?.Close) sc.Close(); else mw.close(); } catch (_e) { try { mw.close(); } catch (_e2) { /* gone */ } }
+	};
+
+	// The window needs a moment before its SteamClient exists; show it once it does.
+	const show = (tries = 0) => {
+		if (closed || shown) return;
+		const sc = win();
+		if (!sc?.ShowWindow) {
+			if (tries < 40) later(() => show(tries + 1), 25);
+			else { dlog(`mirror ${name}: no SteamClient.Window; closed`); close(); }
+			return;
+		}
+		shown = true;
+		const s = size();
+		try { sc.ResizeTo?.(s.w, s.h, scale); } catch (_e) { /* ignore */ }
+		const t = target();
+		const ms = animMs(settings);
+		if (moves()) {
+			const from = offPointFor(t, mon, s.w, s.h, dir(), scale);
+			move(from.x, from.y);
+			try { sc.ShowWindow(); } catch (_e) { /* ignore */ }
+			slide(from, target, ms, activeEffect(settings) === EFFECT_BOUNCE ? easeBack : easeOutCubic, () => { if (!exiting) { const p = target(); move(p.x, p.y); } patchMarkedWindows(); });
+		} else {
+			move(t.x, t.y);
+			try { mdoc.documentElement.classList.add('kitsune-in'); } catch (_e) { /* ignore */ }
+			try { sc.ShowWindow(); } catch (_e) { /* ignore */ }
+		}
+		if (glass) { later(() => markForGlass(mw), 0); later(patchMarkedWindows, 300); }
+	};
+
+	const exit = (ms: number) => {
+		if (closed || exiting) return;
+		exiting = true;
+		if (!shown) { close(); return; }
+		const s = size();
+		const start = target();
+		if (!moves()) {
+			try {
+				const el = mdoc.documentElement;
+				el.style.setProperty('--kitsune-exit-ms', `${ms}ms`);
+				el.classList.add('kitsune-exiting');
+				el.classList.remove('kitsune-in');
+			} catch (_e) { /* ignore */ }
+		}
+		if (effectMovesWindow(activeEffect(settings))) {
+			const end = offPointFor(start, mon, s.w, s.h, dir(), scale);
+			slide(start, () => end, ms, easeOutCubic, () => later(close, 50));
+		} else {
+			later(close, ms + 50);
+		}
+	};
+
+	const mirror: Mirror = { show: () => show(0), exit, close };
+	openMirrors.add(mirror);
+	later(close, MIRROR_MAX_LIFE_MS);
+	return mirror;
+}
+
 interface ActiveToast { cleanup: () => void; }
 const active = new Map<string, ActiveToast>();
 
@@ -438,14 +667,30 @@ function handlePopupCreated(popup: any): void {
 		if (handedOff) return true;
 		if (!trophyOwnsPopup(win, name)) return false;
 		handedOff = true;
+		closeMirrors();
 		removeAnimationCss(win);
 		dlog(`toast ${name} taken over by Kitsune Trophy Toasts; stepping aside`);
 		return true;
 	};
 
+	// "Show on all monitors": copies of a desktop toast on every other monitor.
+	const mirrors: Mirror[] = [];
+	const closeMirrors = () => { for (const mm of mirrors.splice(0)) mm.close(); };
+	const openMirrorCopies = () => {
+		if (inOverlay || !state.current.allMonitors || monitorsPhys.length < 2) return;
+		const real = realMonitorIndex(state.current);
+		for (let k = 0; k < monitorsPhys.length; k++) {
+			if (k === real) continue;
+			const mm = createMirror(win, k, slot, () => toastSize(win, known), glass);
+			if (mm) { mirrors.push(mm); mm.show(); }
+		}
+		dlog(`toast ${name}: ${mirrors.length} mirror(s)`);
+	};
+
 	const cleanup = () => {
 		if (finished) return;
 		finished = true;
+		closeMirrors();
 		for (const t of timers.splice(0)) clearTimeout(t);
 		for (const r of restores.splice(0).reverse()) { try { r(); } catch (_e) { /* ignore */ } }
 		releaseSlot(name);
@@ -522,6 +767,7 @@ function handlePopupCreated(popup: any): void {
 			} catch (_e) { /* doc may be gone */ }
 		}
 		dlog(`toast ${name} exit (${ms} ms)`);
+		for (const mm of mirrors) mm.exit(ms);
 
 		if (!effectMovesWindow(effect)) {
 			later(() => {
@@ -542,24 +788,10 @@ function handlePopupCreated(popup: any): void {
 		}
 
 		const end = offPoint(start, r, w, h, resolvedDirection(activePosition(settings), activeSlideDirection(settings)));
-		slideWindow(start, end, ms, (p) => 1 - Math.pow(1 - p, 3), () => {});
+		slideWindow(start, end, ms, easeOutCubic, () => {});
 	};
 
-	/** Off-screen point beyond the active monitor's edge in direction d (confined to the
-	 *  screen when another monitor sits there, so nothing bleeds onto it). */
-	const offPoint = (start: { x: number; y: number }, r: MonitorRect, w: number, h: number, d: string) => {
-		let x = start.x;
-		let y = start.y;
-		if (d === SLIDE_LEFT) x = r.left - w - OFF_SCREEN_BUFFER;
-		else if (d === SLIDE_RIGHT) x = r.left + r.width + OFF_SCREEN_BUFFER;
-		else if (d === SLIDE_UP) y = r.top - h - OFF_SCREEN_BUFFER;
-		else y = r.top + r.height + OFF_SCREEN_BUFFER;
-		if (hasNeighbor(r, d, scaleNum())) {
-			x = Math.max(r.left, Math.min(x, r.left + r.width - w));
-			y = Math.max(r.top, Math.min(y, r.top + r.height - h));
-		}
-		return { x, y };
-	};
+	const offPoint = (start: { x: number; y: number }, r: MonitorRect, w: number, h: number, d: string) => offPointFor(start, r, w, h, d, scaleNum());
 
 	/** Move the OS window from `a` to `b` over `ms` (rAF), holding Steam's moves off. */
 	const slideWindow = (a: { x: number; y: number }, b: { x: number; y: number } | (() => { x: number; y: number }), ms: number, ease: (p: number) => number, done: () => void) => {
@@ -623,10 +855,7 @@ function handlePopupCreated(popup: any): void {
 			const target = baseTarget();
 			const from = offPoint(target, activeMonitorRect(win, settings), w, h, resolvedDirection(activePosition(settings), activeSlideDirection(settings)));
 			const bounce = activeEffect(settings) === EFFECT_BOUNCE;
-			const easeOut = (p: number) => 1 - Math.pow(1 - p, 3);
-			// Overshoot like the CSS cubic-bezier(0.34, 1.56, 0.64, 1) used for Bounce.
-			const easeBack = (p: number) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
-			slideWindow(from, baseTarget, animMs(settings), bounce ? easeBack : easeOut, () => {
+			slideWindow(from, baseTarget, animMs(settings), bounce ? easeBack : easeOutCubic, () => {
 				if (!exitStarted) { exitAnimating = false; const t = baseTarget(); moveRaw(t.x, t.y); }
 				patchMarkedWindows();
 			});
@@ -635,6 +864,7 @@ function handlePopupCreated(popup: any): void {
 		}
 		// Mica patches the window once it is really on screen (its calls are cheap).
 		if (glass) { later(() => markForGlass(win), 0); later(patchMarkedWindows, 300); }
+		if (!handedOff) { try { openMirrorCopies(); } catch (e) { dlog(`mirrors failed: ${errText(e)}`); } }
 		scheduleExit();
 	};
 

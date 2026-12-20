@@ -178,6 +178,24 @@ export async function fetchMonitors(): Promise<any[]> {
 	} catch (_e) { return []; }
 }
 
+// The last monitor list the backend gave, shared by the toast code and the panel.
+let monitorCache: any[] = [];
+const monitorListeners = new Set<(mons: any[]) => void>();
+export const currentMonitors = (): any[] => monitorCache;
+export function subscribeMonitors(cb: (mons: any[]) => void): () => void {
+	monitorListeners.add(cb);
+	return () => { monitorListeners.delete(cb); };
+}
+/** Ask the backend for the monitors again; listeners hear about a non-empty answer. */
+export async function refreshMonitorList(): Promise<any[]> {
+	const mons = await fetchMonitors();
+	if (mons.length) {
+		monitorCache = mons;
+		monitorListeners.forEach((cb) => { try { cb(mons); } catch (_e) { /* ignore */ } });
+	}
+	return mons;
+}
+
 /** MoveTo uses logical (CSS) pixels, so convert the physical work area by the monitor's DPI scale. */
 export function monitorLogicalRect(m: any): MonitorRect {
 	const scale = (m.dpi || 96) / 96;

@@ -43,13 +43,15 @@ import {
 import { getLangSetting, type Key, LANGUAGE_NAMES, type Lang, type LangSetting, setLangSetting, steamLanguage, t, useLanguage } from './i18n';
 import {
 	clearSoundRaw,
-	fetchMonitors,
+	currentMonitors,
 	getSoundDataUri,
 	importSoundRaw,
 	isBackendOk,
 	loadSettings,
+	refreshMonitorList,
 	saveSettings,
 	subscribeBackend,
+	subscribeMonitors,
 	subscribeSettings,
 	SUPPORTED_SOUND_FORMATS,
 } from './store';
@@ -135,6 +137,23 @@ const TestField = () => {
 	);
 };
 
+const RefreshMonitorsField = ({ count }: { count: number }) => {
+	const [busy, setBusy] = useState(false);
+	const [failed, setFailed] = useState(false);
+	const refresh = () => {
+		setBusy(true);
+		setFailed(false);
+		refreshMonitorList().then((mons) => setFailed(mons.length === 0), () => setFailed(true)).finally(() => setBusy(false));
+	};
+	return (
+		<Field label={t('monitors.label')} description={failed ? t('monitors.fail') : t('monitors.desc', { n: count })}>
+			<DialogButton style={{ minWidth: '200px' }} disabled={busy} onClick={refresh}>
+				{t('monitors.button')}
+			</DialogButton>
+		</Field>
+	);
+};
+
 const LanguageField = () => {
 	const [setting, setSetting] = useState<LangSetting>(getLangSetting);
 	const [steamLang, setSteamLang] = useState<Lang>('en');
@@ -160,19 +179,20 @@ export const SettingsPanel = () => {
 	useLanguage();
 	const [settings, setSettings] = useState<Settings | null>(null);
 	const [section, setSection] = useState<string>(SECTION_GENERAL);
-	const [monitors, setMonitors] = useState<any[]>([]);
+	const [monitors, setMonitors] = useState<any[]>(currentMonitors());
 	const [backendOk, setBackendOk] = useState<boolean>(isBackendOk());
 	const [micaOk, setMicaOk] = useState<boolean | null>(micaStatus());
 
 	useEffect(() => {
 		loadSettings().then(setSettings);
-		fetchMonitors().then(setMonitors);
+		const offMonitors = subscribeMonitors(setMonitors);
+		if (!currentMonitors().length) void refreshMonitorList();
 		const offBackend = subscribeBackend(setBackendOk);
 		const offMica = subscribeMica(setMicaOk);
 		probeMica();
 		// Settings reloaded once the backend answers again.
 		const offSettings = subscribeSettings(setSettings);
-		return () => { offBackend(); offSettings(); offMica(); };
+		return () => { offBackend(); offSettings(); offMica(); offMonitors(); };
 	}, []);
 
 	const monitorOptions = [
@@ -337,6 +357,14 @@ export const SettingsPanel = () => {
 				selectedOption={settings.monitorIndex}
 				disabled={!settings.enabled}
 				onChange={(opt: SingleDropdownOption) => update('monitorIndex', opt.data as number)}
+			/>
+			<RefreshMonitorsField count={monitors.length} />
+			<ToggleField
+				label={t('general.allMonitors')}
+				description={monitors.length > 1 ? t('general.allMonitorsDesc') : t('general.allMonitorsOne')}
+				checked={settings.allMonitors}
+				disabled={!settings.enabled}
+				onChange={(checked: boolean) => update('allMonitors', checked)}
 			/>
 			<DropdownItem
 				label={t('general.animation')}

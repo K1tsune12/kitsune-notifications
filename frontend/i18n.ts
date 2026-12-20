@@ -65,6 +65,13 @@ const en = {
 	'test.fail': 'Steam did not accept the test notification.',
 
 	'monitor.auto': 'Automatic (current screen)',
+	'monitors.label': 'Monitor list',
+	'monitors.desc': '{n} monitor(s) found. Refresh after plugging in, removing or rearranging a screen.',
+	'monitors.fail': 'Could not read the monitors (backend not answering). Try again in a moment.',
+	'monitors.button': 'Refresh monitors',
+	'general.allMonitors': 'Show on all monitors',
+	'general.allMonitorsDesc': 'Desktop toasts also appear on every other monitor, at the same corner, each at its own scale. The sound plays once. Toasts inside the game overlay stay on the game\'s screen.',
+	'general.allMonitorsOne': 'Only one monitor found. Plug in another screen and press Refresh monitors.',
 	'monitor.item': 'Monitor {n}{primary} - {w}x{h}',
 	'monitor.primary': ' (primary)',
 
@@ -174,6 +181,13 @@ const ptBR: Record<Key, string> = {
 	'test.fail': 'O Steam não aceitou a notificação de teste.',
 
 	'monitor.auto': 'Automático (tela atual)',
+	'monitors.label': 'Lista de monitores',
+	'monitors.desc': '{n} monitor(es) encontrado(s). Atualize depois de conectar, remover ou reorganizar uma tela.',
+	'monitors.fail': 'Não deu para ler os monitores (o backend não respondeu). Tente de novo em instantes.',
+	'monitors.button': 'Atualizar monitores',
+	'general.allMonitors': 'Mostrar em todos os monitores',
+	'general.allMonitorsDesc': 'As notificações do desktop aparecem também em todos os outros monitores, no mesmo canto, cada uma na escala do seu monitor. O som toca uma vez só. As que aparecem dentro do overlay do jogo ficam na tela do jogo.',
+	'general.allMonitorsOne': 'Só um monitor encontrado. Conecte outra tela e aperte Atualizar monitores.',
 	'monitor.item': 'Monitor {n}{primary} - {w}x{h}',
 	'monitor.primary': ' (principal)',
 

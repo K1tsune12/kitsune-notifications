@@ -36,6 +36,7 @@ local SETTINGS_DEFAULTS = {
     bgL = 8,
     bgOpacity = 70,
     bgBlur = true,
+    allMonitors = false,
     customSoundsEnabled = false,
     masterVolume = 100,
     soundFileMessage = "",
