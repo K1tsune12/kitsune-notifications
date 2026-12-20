@@ -403,7 +403,7 @@ const easeBack = (p: number): number => { const c1 = 1.70158, c3 = c1 + 1; retur
 
 // --- "show on all monitors": a mirror window per other monitor ------------------------------
 
-interface Mirror { show: () => void; exit: (ms: number) => void; close: () => void; }
+interface Mirror { show: () => void; close: () => void; }
 
 const MIRROR_PREFIX = 'kitsunemirror_';
 const MIRROR_MAX_LIFE_MS = 60000;
@@ -444,7 +444,7 @@ function nodeAt(path: number[], root: Node): Node | null {
 /** Open a copy of toast window `src` on monitor `k`: made by Steam's own popup creator
  *  with the toast's creation params (same window kind and flags), the content kept in
  *  sync, clicks passed to the real toast. Silent: the sound plays once, from the real toast. */
-function createMirror(src: any, params: any, k: number, slot: number, size: () => Size, glass: boolean): Mirror | null {
+function createMirror(src: any, params: any, k: number, slot: number, size: () => Size, glass: boolean, motion: () => { dx: number; dy: number }): Mirror | null {
 	const mon = monitorsLogical[k];
 	const phys = monitorsPhys[k];
 	const sdoc = src?.document;
@@ -453,7 +453,6 @@ function createMirror(src: any, params: any, k: number, slot: number, size: () =
 	if (typeof create !== 'function' || !params || typeof params !== 'object') { dlog('no popup creator or toast params; no mirror'); return null; }
 	const scale = phys.scale;
 	const name = `${MIRROR_PREFIX}${Date.now().toString(36)}_${k}`;
-	const settings = state.current;
 	const sz0 = size();
 	let mw: any = null;
 	try {
@@ -481,7 +480,6 @@ function createMirror(src: any, params: any, k: number, slot: number, size: () =
 
 	let closed = false;
 	let shown = false;
-	let exiting = false;
 	const timers: number[] = [];
 	const later = (fn: () => void, ms: number) => { timers.push(window.setTimeout(fn, Math.max(0, ms))); };
 
@@ -523,32 +521,46 @@ function createMirror(src: any, params: any, k: number, slot: number, size: () =
 	});
 
 	const win = () => mw?.SteamClient?.Window;
+	let lastX = NaN;
+	let lastY = NaN;
 	const move = (x: number, y: number) => {
+		if (x === lastX && y === lastY) return;
+		lastX = x;
+		lastY = y;
 		try { const sc = win(); if (sc?.MoveTo) sc.MoveTo(x, y, scale); else mw.moveTo(x, y); } catch (_e) { /* gone */ }
 	};
 	const target = () => computeTargetXY(mw, state.current, slot, size(), mon);
-	const dir = () => resolvedDirection(activePosition(settings), activeSlideDirection(settings));
-	const moves = () => glass && effectMovesWindow(activeEffect(settings));
+	// Where the copy sits now: its own spot, plus the original's current offset from its
+	// spot (the original's slide, bounce or park), converted to this monitor's scale.
+	const place = () => {
+		const t = target();
+		const o = motion();
+		move(Math.round(t.x + o.dx / scale), Math.round(t.y + o.dy / scale));
+	};
 
-	let animX = 0;
-	let animY = 0;
-	const slide = (a: { x: number; y: number }, b: () => { x: number; y: number }, ms: number, ease: (p: number) => number, done: () => void) => {
-		const startedAt = performance.now();
-		// Timer frames: a mirror window that was just shown may not run its rAF yet.
-		const raf = (fn: () => void) => { timers.push(window.setTimeout(fn, 16)); };
-		const step = () => {
-			if (closed) return;
-			const to = b();
-			const p = Math.min((performance.now() - startedAt) / ms, 1);
-			const e = ease(p);
-			animX = Math.round(a.x + (to.x - a.x) * e);
-			animY = Math.round(a.y + (to.y - a.y) * e);
-			move(animX, animY);
-			if (p < 1) raf(step);
-			else done();
-		};
-		move(a.x, a.y);
-		raf(step);
+	// The entry/exit classes (and the exit length) follow the original's html element,
+	// so the CSS animations start on the same frame.
+	const syncRootClass = () => {
+		try {
+			const se = sdoc.documentElement;
+			const me = mdoc.documentElement;
+			if (me.className !== se.className) me.className = se.className;
+			const ms = se.style.getPropertyValue('--kitsune-exit-ms');
+			if (ms && me.style.getPropertyValue('--kitsune-exit-ms') !== ms) me.style.setProperty('--kitsune-exit-ms', ms);
+		} catch (_e) { /* a window is gone */ }
+	};
+	const rootObserver = new (src.MutationObserver || MutationObserver)(() => { if (!closed) syncRootClass(); });
+	try { rootObserver.observe(sdoc.documentElement, { attributes: true, attributeFilter: ['class', 'style'] }); } catch (_e) { /* ignore */ }
+
+	// The toast's own styles arrive after its window exists: take them again at show time.
+	const copyHead = () => {
+		try {
+			for (const el of Array.from(mdoc.head.querySelectorAll('style, link[rel~="stylesheet"]')) as Element[]) el.remove();
+			for (const el of Array.from(sdoc.head?.children ?? []) as Element[]) {
+				const tag = el.tagName;
+				if (tag === 'STYLE' || (tag === 'LINK' && /stylesheet/i.test(el.getAttribute('rel') || ''))) mdoc.head.appendChild(mdoc.importNode(el, true));
+			}
+		} catch (_e) { /* ignore */ }
 	};
 
 	const close = () => {
@@ -557,59 +569,38 @@ function createMirror(src: any, params: any, k: number, slot: number, size: () =
 		openMirrors.delete(mirror);
 		for (const t of timers.splice(0)) clearTimeout(t);
 		try { observer.disconnect(); } catch (_e) { /* ignore */ }
+		try { rootObserver.disconnect(); } catch (_e) { /* ignore */ }
 		try { const sc = win(); if (sc?.Close) sc.Close(); else mw.close(); } catch (_e) { try { mw.close(); } catch (_e2) { /* gone */ } }
 	};
 
-	// The window needs a moment before its SteamClient exists; show it once it does.
+	// Follow the original every frame (timer frames: a just-shown window may not run rAF yet).
+	const follow = () => {
+		if (closed) return;
+		place();
+		timers.push(window.setTimeout(follow, 16));
+	};
+
+	/** Show the copy now (the original was just shown); it then moves with the original. */
 	const show = (tries = 0) => {
 		if (closed || shown) return;
 		const sc = win();
 		if (!sc?.ShowWindow) {
-			if (tries < 40) later(() => show(tries + 1), 25);
+			if (tries < 40) later(() => show(tries + 1), 10);
 			else { dlog(`mirror ${name}: no SteamClient.Window; closed`); close(); }
 			return;
 		}
 		shown = true;
+		copyHead();
+		syncRootClass();
 		const s = size();
 		try { sc.ResizeTo?.(s.w, s.h, scale); } catch (_e) { /* ignore */ }
-		const t = target();
-		const ms = animMs(settings);
-		if (moves()) {
-			const from = offPointFor(t, mon, s.w, s.h, dir(), scale);
-			move(from.x, from.y);
-			try { sc.ShowWindow(); } catch (_e) { /* ignore */ }
-			slide(from, target, ms, activeEffect(settings) === EFFECT_BOUNCE ? easeBack : easeOutCubic, () => { if (!exiting) { const p = target(); move(p.x, p.y); } patchMarkedWindows(); });
-		} else {
-			move(t.x, t.y);
-			try { mdoc.documentElement.classList.add('kitsune-in'); } catch (_e) { /* ignore */ }
-			try { sc.ShowWindow(); } catch (_e) { /* ignore */ }
-		}
+		place();
+		try { sc.ShowWindow(); } catch (_e) { /* ignore */ }
+		follow();
 		if (glass) { later(() => markForGlass(mw), 0); later(patchMarkedWindows, 300); }
 	};
 
-	const exit = (ms: number) => {
-		if (closed || exiting) return;
-		exiting = true;
-		if (!shown) { close(); return; }
-		const s = size();
-		const start = target();
-		if (!moves()) {
-			try {
-				const el = mdoc.documentElement;
-				el.style.setProperty('--kitsune-exit-ms', `${ms}ms`);
-				el.classList.add('kitsune-exiting');
-				el.classList.remove('kitsune-in');
-			} catch (_e) { /* ignore */ }
-		}
-		if (effectMovesWindow(activeEffect(settings))) {
-			const end = offPointFor(start, mon, s.w, s.h, dir(), scale);
-			slide(start, () => end, ms, easeOutCubic, () => later(close, 50));
-		} else {
-			later(close, ms + 50);
-		}
-	};
-
-	const mirror: Mirror = { show: () => show(0), exit, close };
+	const mirror: Mirror = { show: () => show(0), close };
 	openMirrors.add(mirror);
 	later(close, MIRROR_MAX_LIFE_MS);
 	return mirror;
@@ -684,13 +675,23 @@ function handlePopupCreated(popup: any): void {
 	// "Show on all monitors": copies of a desktop toast on every other monitor.
 	const mirrors: Mirror[] = [];
 	const closeMirrors = () => { for (const mm of mirrors.splice(0)) mm.close(); };
-	const openMirrorCopies = () => {
+	// The original's current offset from its resting spot, in physical pixels: the copies
+	// add it to their own spot, so they move (or stay still) exactly like the original.
+	const motion = () => {
+		if (!exitAnimating) return { dx: 0, dy: 0 };
+		const b = baseTarget();
+		const k = scaleNum();
+		return { dx: (exitX - b.x) * k, dy: (exitY - b.y) * k };
+	};
+	// Made as soon as the toast window exists (hidden), so they can show on the same
+	// frame as the original.
+	const prepareMirrors = () => {
 		if (inOverlay || !state.current.allMonitors || monitorsPhys.length < 2) return;
 		const real = realMonitorIndex(state.current);
 		for (let k = 0; k < monitorsPhys.length; k++) {
 			if (k === real) continue;
-			const mm = createMirror(win, params, k, slot, () => toastSize(win, known), glass);
-			if (mm) { mirrors.push(mm); mm.show(); }
+			const mm = createMirror(win, params, k, slot, () => toastSize(win, known), glass, motion);
+			if (mm) mirrors.push(mm);
 		}
 		dlog(`toast ${name}: ${mirrors.length} mirror(s)`);
 	};
@@ -775,7 +776,6 @@ function handlePopupCreated(popup: any): void {
 			} catch (_e) { /* doc may be gone */ }
 		}
 		dlog(`toast ${name} exit (${ms} ms)`);
-		for (const mm of mirrors) mm.exit(ms);
 
 		if (!effectMovesWindow(effect)) {
 			later(() => {
@@ -872,7 +872,7 @@ function handlePopupCreated(popup: any): void {
 		}
 		// Mica patches the window once it is really on screen (its calls are cheap).
 		if (glass) { later(() => markForGlass(win), 0); later(patchMarkedWindows, 300); }
-		if (!handedOff) { try { openMirrorCopies(); } catch (e) { dlog(`mirrors failed: ${errText(e)}`); } }
+		if (!handedOff) for (const mm of mirrors) { try { mm.show(); } catch (e) { dlog(`mirror show failed: ${errText(e)}`); } }
 		scheduleExit();
 	};
 
@@ -886,6 +886,7 @@ function handlePopupCreated(popup: any): void {
 	// No ShowWindow seen (hook missing, or Steam showed it another way): start anyway.
 	later(onShown, rShow ? SHOW_FALLBACK_MS : 0);
 
+	try { prepareMirrors(); } catch (e) { dlog(`mirrors failed: ${errText(e)}`); }
 	dlog(`toast ${name} hooked into slot ${slot}`);
 }
 
