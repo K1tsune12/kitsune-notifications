@@ -94,8 +94,25 @@ function activeMargins(s: Settings): { mt: number; mr: number; mb: number; ml: n
 // Logical monitor rects, enumerated once at startup (a native call; running it while a
 // game changes the display mode can crash the enumeration).
 let monitorsLogical: MonitorRect[] = [];
+// Full monitor rects in physical pixels plus each monitor's scale (1.0 = 100 %).
+let monitorsPhys: (MonitorRect & { scale: number })[] = [];
 function refreshMonitors(): void {
-	fetchMonitors().then((mons) => { monitorsLogical = mons.map(monitorLogicalRect); }).catch(() => {});
+	fetchMonitors().then((mons) => {
+		monitorsLogical = mons.map(monitorLogicalRect);
+		monitorsPhys = mons.map((m: any) => ({
+			left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top, scale: (m.dpi || 96) / 96,
+		}));
+	}).catch(() => {});
+}
+
+/** Scale of the monitor chosen for desktop toasts, or null (automatic / in-game).
+ *  Steam passes its primary monitor's scale with every move and resize, which makes a
+ *  toast on a monitor with another scale too big and misplaced; Steam's browser is
+ *  per-monitor DPI aware, so passing that monitor's own scale renders it correctly. */
+function chosenMonitorScale(settings: Settings, inOverlay: boolean): number | null {
+	if (inOverlay) return null;
+	const idx = activeMonitorIndex(settings);
+	return idx >= 0 && monitorsPhys[idx] ? monitorsPhys[idx].scale : null;
 }
 
 // The DPI Steam passes to MoveTo for desktop toasts (its default monitor's scale), used
@@ -109,10 +126,13 @@ function refreshDefaultDpi(): void {
 	} catch (_e) { /* optional */ }
 }
 
-/** Work area used for positioning: the chosen monitor, or the toast's current screen. */
+/** Work area used for positioning: the chosen monitor, or the toast's current screen.
+ *  Toasts inside the game overlay always use the overlay's own surface (the game's
+ *  screen): monitor coordinates mean nothing there. */
 function activeMonitorRect(win: any, settings: Settings): MonitorRect {
 	const idx = activeMonitorIndex(settings);
-	if (idx >= 0 && monitorsLogical[idx]) return monitorsLogical[idx];
+	const inOverlay = TOAST_NAME_RE.exec(String(win?.name || ''))?.[1] !== undefined;
+	if (!inOverlay && idx >= 0 && monitorsLogical[idx]) return monitorsLogical[idx];
 	const s = win.screen || {};
 	return { left: s.availLeft || 0, top: s.availTop || 0, width: s.availWidth || 1920, height: s.availHeight || 1080 };
 }
@@ -120,15 +140,22 @@ function activeMonitorRect(win: any, settings: Settings): MonitorRect {
 const rectsOverlapV = (a: MonitorRect, b: MonitorRect): boolean => a.top < b.top + b.height && a.top + a.height > b.top;
 const rectsOverlapH = (a: MonitorRect, b: MonitorRect): boolean => a.left < b.left + b.width && a.left + a.width > b.left;
 
-/** Whether another monitor sits immediately beyond `rect` in direction `dir`. */
-function hasNeighbor(rect: MonitorRect, dir: string): boolean {
-	const T = 8;
-	for (const m of monitorsLogical) {
-		if (Math.abs(m.left - rect.left) < T && Math.abs(m.top - rect.top) < T && Math.abs(m.width - rect.width) < T) continue;
-		if (dir === SLIDE_RIGHT && m.left >= rect.left + rect.width - T && rectsOverlapV(m, rect)) return true;
-		if (dir === SLIDE_LEFT && m.left + m.width <= rect.left + T && rectsOverlapV(m, rect)) return true;
-		if (dir === SLIDE_DOWN && m.top >= rect.top + rect.height - T && rectsOverlapH(m, rect)) return true;
-		if (dir === SLIDE_UP && m.top + m.height <= rect.top + T && rectsOverlapH(m, rect)) return true;
+/** Whether another monitor sits immediately beyond `rect` (logical, at `scale`) in
+ *  direction `dir`. Compared in physical pixels: logical rects of monitors with
+ *  different scales do not line up. */
+function hasNeighbor(rect: MonitorRect, dir: string, scale: number): boolean {
+	const T = 12;
+	const k = scale > 0 ? scale : 1;
+	const r = { left: rect.left * k, top: rect.top * k, width: rect.width * k, height: rect.height * k };
+	const cx = r.left + r.width / 2;
+	const cy = r.top + r.height / 2;
+	for (const m of monitorsPhys) {
+		// Skip the monitor the rect is on.
+		if (cx >= m.left && cx < m.left + m.width && cy >= m.top && cy < m.top + m.height) continue;
+		if (dir === SLIDE_RIGHT && m.left >= r.left + r.width - T && rectsOverlapV(m, r)) return true;
+		if (dir === SLIDE_LEFT && m.left + m.width <= r.left + T && rectsOverlapV(m, r)) return true;
+		if (dir === SLIDE_DOWN && m.top >= r.top + r.height - T && rectsOverlapH(m, r)) return true;
+		if (dir === SLIDE_UP && m.top + m.height <= r.top + T && rectsOverlapH(m, r)) return true;
 	}
 	return false;
 }
@@ -389,7 +416,11 @@ function handlePopupCreated(popup: any): void {
 
 	// Snapshot before hooking: drives our own moves without recursing through the hook.
 	const rawMove = sc.MoveTo.bind(sc);
-	const moveRaw = (x: number, y: number) => { try { rawMove(x, y, dpi); } catch (_e) { /* window gone */ } };
+	const inOverlay = !!m[1];
+	// The DPI sent with our moves and resizes: the chosen monitor's own scale, else Steam's.
+	const useDpi = (): unknown => chosenMonitorScale(state.current, inOverlay) ?? dpi;
+	const scaleNum = (): number => { const v = Number(useDpi()); return v > 0 ? v : 1; };
+	const moveRaw = (x: number, y: number) => { try { rawMove(x, y, useDpi()); } catch (_e) { /* window gone */ } };
 
 	/** Trophy Toasts took the window over after us: step aside for good. */
 	const steppedAside = (): boolean => {
@@ -417,14 +448,15 @@ function handlePopupCreated(popup: any): void {
 		if (rest.length) dpi = rest[0];
 		if (!live() || steppedAside()) return orig.call(this, x, y, ...rest);
 		const t = targetFor();
-		return orig.call(this, t.x, t.y, dpi);
+		return orig.call(this, t.x, t.y, useDpi());
 	}, false);
 	if (rMove) restores.push(rMove);
 	else dlog(`MoveTo hook failed on ${name}`);
 
 	// Learn the size Steam gives the toast; a size change re-places it at once.
 	const rSize = patchMethod(sc, 'ResizeTo', (orig, live) => function (this: any, w: number, h: number, ...rest: unknown[]) {
-		const ret = orig.call(this, w, h, ...rest);
+		const mon = chosenMonitorScale(state.current, inOverlay);
+		const ret = mon !== null && typeof w === 'number' && typeof h === 'number' ? orig.call(this, w, h, mon) : orig.call(this, w, h, ...rest);
 		if (live() && !handedOff && typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0 && (w !== known.w || h !== known.h)) {
 			known.w = w;
 			known.h = h;
@@ -486,10 +518,10 @@ function handlePopupCreated(popup: any): void {
 				// Park off a neighbour-free edge so the backdrop leaves without touching another screen.
 				let px = start.x;
 				let py = start.y;
-				if (!hasNeighbor(r, SLIDE_DOWN)) py = r.top + r.height + OFF_SCREEN_BUFFER;
-				else if (!hasNeighbor(r, SLIDE_UP)) py = r.top - h - OFF_SCREEN_BUFFER;
-				else if (!hasNeighbor(r, SLIDE_RIGHT)) px = r.left + r.width + OFF_SCREEN_BUFFER;
-				else if (!hasNeighbor(r, SLIDE_LEFT)) px = r.left - w - OFF_SCREEN_BUFFER;
+				if (!hasNeighbor(r, SLIDE_DOWN, scaleNum())) py = r.top + r.height + OFF_SCREEN_BUFFER;
+				else if (!hasNeighbor(r, SLIDE_UP, scaleNum())) py = r.top - h - OFF_SCREEN_BUFFER;
+				else if (!hasNeighbor(r, SLIDE_RIGHT, scaleNum())) px = r.left + r.width + OFF_SCREEN_BUFFER;
+				else if (!hasNeighbor(r, SLIDE_LEFT, scaleNum())) px = r.left - w - OFF_SCREEN_BUFFER;
 				exitX = px;
 				exitY = py;
 				exitAnimating = true;
@@ -511,7 +543,7 @@ function handlePopupCreated(popup: any): void {
 		else if (d === SLIDE_RIGHT) x = r.left + r.width + OFF_SCREEN_BUFFER;
 		else if (d === SLIDE_UP) y = r.top - h - OFF_SCREEN_BUFFER;
 		else y = r.top + r.height + OFF_SCREEN_BUFFER;
-		if (hasNeighbor(r, d)) {
+		if (hasNeighbor(r, d, scaleNum())) {
 			x = Math.max(r.left, Math.min(x, r.left + r.width - w));
 			y = Math.max(r.top, Math.min(y, r.top + r.height - h));
 		}
