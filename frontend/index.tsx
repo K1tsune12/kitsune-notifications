@@ -534,7 +534,8 @@ function createMirror(src: any, params: any, k: number, slot: number, size: () =
 	let animY = 0;
 	const slide = (a: { x: number; y: number }, b: () => { x: number; y: number }, ms: number, ease: (p: number) => number, done: () => void) => {
 		const startedAt = performance.now();
-		const raf = (fn: () => void) => (typeof mw.requestAnimationFrame === 'function' ? mw.requestAnimationFrame(fn) : setTimeout(fn, FRAME_FALLBACK_MS));
+		// Timer frames: a mirror window that was just shown may not run its rAF yet.
+		const raf = (fn: () => void) => { timers.push(window.setTimeout(fn, 16)); };
 		const step = () => {
 			if (closed) return;
 			const to = b();
