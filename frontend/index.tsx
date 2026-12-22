@@ -746,9 +746,17 @@ function handlePopupCreated(popup: any): void {
 			injectAnimationCss(win, activeEffect(state.current), activePosition(state.current), activeSlideDirection(state.current), animMs(state.current));
 			if (glass) markForGlass(win);
 			if (state.current.bgCustom) {
-				// Steam renders the card a moment after the window exists.
-				const tryTag = (n: number) => { if (!finished && !handedOff && !tagCard(win) && n < 40) setTimeout(() => tryTag(n + 1), 25); };
-				tryTag(0);
+				// Steam renders the card some time after the window exists (later still when
+				// its images are slow): watch the document until the card is there.
+				if (!tagCard(win)) {
+					try {
+						const obs = new (win.MutationObserver || MutationObserver)(() => {
+							if (finished || handedOff || tagCard(win)) obs.disconnect();
+						});
+						obs.observe(win.document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'style'] });
+						restores.push(() => obs.disconnect());
+					} catch (_e) { /* fall back to the show-time check */ }
+				}
 			}
 		} else if (attempts < DOC_READY_RETRY_LIMIT) {
 			setTimeout(() => tryInject(attempts + 1), DOC_READY_RETRY_MS);
@@ -856,6 +864,8 @@ function handlePopupCreated(popup: any): void {
 	const onShown = () => {
 		if (shownAt || finished) return;
 		shownAt = Date.now();
+		// The card is on screen by now: make sure the background rule has it.
+		if (!handedOff && state.current.bgCustom) { try { tagCard(win); } catch (_e) { /* ignore */ } }
 		if (!handedOff && glassMoves()) {
 			// Slide the blurred window in from off-screen; Steam's moves wait until it lands.
 			const settings = state.current;
