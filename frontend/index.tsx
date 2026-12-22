@@ -286,7 +286,9 @@ function backgroundCss(s: Settings): string {
 	const l = clamp(s.bgL, 0, 100, 8);
 	const a = clamp(s.bgOpacity, 0, 100, 70) / 100;
 	const light = Math.min(100, l + 8);
-	return `[${CARD_ATTR}] { background: radial-gradient(155.42% 100% at 0 0, hsla(${h}, ${sat}%, ${light}%, ${a}) 0%, hsla(${h}, ${sat}%, ${l}%, ${a}) 100%) !important; }`;
+	// Steam's card is body > #popup_target > div; the selector needs no JS timing (the
+	// tag is kept for markup that differs).
+	return `#popup_target > div:first-child, [${CARD_ATTR}] { background: radial-gradient(155.42% 100% at 0 0, hsla(${h}, ${sat}%, ${light}%, ${a}) 0%, hsla(${h}, ${sat}%, ${l}%, ${a}) 100%) !important; }`;
 }
 
 /** Mark Steam's toast card (the first element under body with a gradient background),
