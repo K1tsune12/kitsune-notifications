@@ -304,6 +304,10 @@ function tagCard(win: any): boolean {
 		} catch (_e) { /* detached */ }
 		if (depth < 4) for (const c of Array.from(el.children)) queue.push([c, depth + 1]);
 	}
+	// Steam's toast stylesheet can load after the card exists, so the gradient is not
+	// computed yet: fall back to the card's place in Steam's toast markup (body > div > div).
+	const card = doc.body.firstElementChild?.firstElementChild;
+	if (card && card.childElementCount > 0) { card.setAttribute(CARD_ATTR, '1'); return true; }
 	return false;
 }
 
