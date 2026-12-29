@@ -1,0 +1,16 @@
+minimumReleaseAgeStrict: true
+overrides:
+  "semver@6": ^6.3.2
+  terser: ^5.51.3
+  "glob@11": ^15.0.17
+  qs: ^6.16.1
+  serialize-javascript: ^7.1.3
+  source-map-js: ^1.2.2
+  "brace-expansion@1": ^1.1.21
+  "brace-expansion@2": ^2.1.7
+  "brace-expansion@5": ^5.0.12
+  baseline-browser-mapping: ^2.11.0
+  browserslist: ^4.28.7
+  immutable: ^5.1.8
+allowBuilds:
+  "@parcel/watcher": false
